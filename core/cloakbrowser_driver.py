@@ -73,7 +73,7 @@ class CloakElement:
         except Exception:
             # 部分非 input 元素不支持 fill，回退键盘清空。
             self.click()
-            self.page.keyboard.press("Meta+A")
+            self.page.keyboard.press("ControlOrMeta+A")
             self.page.keyboard.press("Backspace")
 
     @property
@@ -84,27 +84,52 @@ class CloakElement:
             return ""
 
     def send_keys(self, *values: str) -> None:
-        # 兼容 Selenium: el.send_keys(Keys.COMMAND, 'a')。
+        """Append keystrokes, matching Selenium across repeated calls."""
         text = "".join(str(v or "") for v in values)
-        lower = text.lower()
-        try:
-            self.click()
-        except Exception:
-            pass
-        if "\ue03d" in text or "\ue009" in text or "command" in lower or "control" in lower:
-            # Selenium Keys.CONTROL/COMMAND 编码可能传入私有区字符；这里按全选处理。
-            try:
-                self.page.keyboard.press("Meta+A")
-            except Exception:
-                self.page.keyboard.press("Control+A")
+        if not text:
             return
-        try:
-            if self.locator is not None:
-                self.locator.fill(text, timeout=10000)
+        # Clicking for every chunk can move the caret or collapse a selection.
+        target = self.locator if self.locator is not None else self.handle
+        target.focus(timeout=10000)
+        modifiers = []
+        modifier_keys = {"\ue008": "Shift", "\ue009": "Control",
+                         "\ue00a": "Alt", "\ue03d": "Meta"}
+        special_keys = {
+            "\ue003": "Backspace", "\ue004": "Tab", "\ue005": "Clear",
+            "\ue006": "Enter", "\ue007": "Enter", "\ue00b": "Pause",
+            "\ue00c": "Escape", "\ue00e": "PageUp", "\ue00f": "PageDown",
+            "\ue010": "End", "\ue011": "Home", "\ue012": "ArrowLeft",
+            "\ue013": "ArrowUp", "\ue014": "ArrowRight", "\ue015": "ArrowDown",
+            "\ue016": "Insert", "\ue017": "Delete",
+        }
+        buffer = []
+
+        def flush():
+            if not buffer:
+                return
+            chunk = "".join(buffer)
+            if modifiers:
+                for char in chunk:
+                    self.page.keyboard.press("+".join([*modifiers, char]))
             else:
-                self.handle.fill(text, timeout=10000)
-        except Exception:
-            self.page.keyboard.type(text, delay=35)
+                self.page.keyboard.type(chunk, delay=35)
+            buffer.clear()
+
+        for char in text:
+            if char in modifier_keys:
+                flush()
+                key = modifier_keys[char]
+                if key not in modifiers:
+                    modifiers.append(key)
+            elif char == "\ue000":  # Selenium Keys.NULL releases modifiers.
+                flush()
+                modifiers.clear()
+            elif char in special_keys:
+                flush()
+                self.page.keyboard.press("+".join([*modifiers, special_keys[char]]))
+            else:
+                buffer.append(char)
+        flush()
 
     def get_attribute(self, name: str) -> str | None:
         try:

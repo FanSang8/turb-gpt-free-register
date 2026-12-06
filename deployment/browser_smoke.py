@@ -6,13 +6,20 @@ import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
+from unittest.mock import patch
 
 from config import camoufox as cfg
 from config import proxy as proxy_cfg
 from core.camoufox_driver import build_camoufox_driver
+from core.roxy_registration import _email_input_value_state, _human_type_text
 
 HTML = b"""<!doctype html><title>Camoufox smoke</title>
-<input id="email"><button id="submit" onclick="document.title='clicked'">Go</button>"""
+<input id="email" type="email" name="username" autocomplete="email"><input id="password" type="password">
+<button id="submit" onclick="document.title='clicked'">Go</button>
+<script>
+window.keyEvents = [];
+document.addEventListener('keydown', event => window.keyEvents.push(event.key));
+</script>"""
 seen = []
 
 
@@ -53,6 +60,33 @@ def exercise(headless):
         element = driver.find_element("css selector", "#email")
         element.send_keys("smoke@example.test")
         assert driver.execute_script("return arguments[0].value;", element) == "smoke@example.test"
+        email_handle = driver.execute_script("return document.getElementById('email');")
+        assert email_handle.handle is not None
+        # Exercise the actual shared registration helper, which sends chunks.
+        # A one-shot send_keys smoke missed the former fill-replacement bug.
+        with patch("core.roxy_registration._browser_actions_enabled", return_value=True), \
+             patch("core.roxy_registration._human_scroll_to"), \
+             patch("core.roxy_registration._human_click", side_effect=lambda driver, el, **kw: el.click()), \
+             patch("core.roxy_registration.human_delay"):
+            _human_type_text(driver, email_handle, "replacement@example.com", clear=True)
+            assert driver.execute_script("return arguments[0].value;", element) == "replacement@example.com"
+            state = _email_input_value_state(driver)
+            assert any(item["value"] == "replacement@example.com" for item in state["inputs"])
+            password = driver.find_element("css selector", "#password")
+            _human_type_text(driver, password, "control-command-Test123!", clear=True)
+            assert driver.execute_script("return arguments[0].value;", password) == "control-command-Test123!"
+        from selenium.webdriver.common.keys import Keys
+        element.send_keys(Keys.CONTROL, "a")
+        element.send_keys(Keys.BACKSPACE)
+        for chunk in ("chunk", "ed", "@example", ".com"):
+            element.send_keys(chunk)
+        assert driver.execute_script("return arguments[0].value;", element) == "chunked@example.com"
+        keys = driver.execute_script("return window.keyEvents;")
+        assert "Backspace" in keys and "Control" in keys and "m" in keys
+        assert driver.execute_script(
+            "return document.querySelector('#email').value.includes('\\ue003');",
+        ) is False
+        print(f"CAMOUFOX_INPUT_OK headless={headless} shared_typing=True keyboard_events=True", flush=True)
         assert driver.execute_async_script(
             "const done = arguments[arguments.length - 1]; setTimeout(() => done(arguments[0] + 1), 5);", 41,
         ) == 42

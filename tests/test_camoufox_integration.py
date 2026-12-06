@@ -7,6 +7,90 @@ import pytest
 from config import camoufox as cfg
 from core import camoufox_driver as backend
 from core import proxy_chain
+from core.cloakbrowser_driver import CloakElement
+
+
+@pytest.fixture(params=["locator", "handle"])
+def text_input(request):
+    """Model fill replacement versus keyboard insertion and selection."""
+    state = SimpleNamespace(value="", selected=False, literal_keys=[], chords=[])
+    keyboard = Mock()
+    locator = Mock()
+
+    def fill(text, **kwargs):
+        state.value = text
+        state.selected = False
+
+    def type_text(text, **kwargs):
+        state.literal_keys.append(text)
+        state.value = text if state.selected else state.value + text
+        state.selected = False
+
+    def press(key):
+        state.chords.append(key)
+        if key in ("Control+A", "Meta+A", "Control+a", "Meta+a", "ControlOrMeta+A"):
+            state.selected = True
+        elif key == "Backspace":
+            state.value = "" if state.selected else state.value[:-1]
+            state.selected = False
+
+    keyboard.type.side_effect = type_text
+    keyboard.press.side_effect = press
+    locator.fill.side_effect = fill
+    page = SimpleNamespace(keyboard=keyboard)
+    element = (CloakElement(page, locator=locator) if request.param == "locator"
+               else CloakElement(page, handle=locator))
+    return state, element, keyboard
+
+
+def test_send_keys_appends_chunks_instead_of_replacing(text_input):
+    state, element, _ = text_input
+    for chunk in ("sm", "oke", "@", "example", ".", "co", "m"):
+        element.send_keys(chunk)
+    assert state.value == "smoke@example.com"
+
+
+def test_shared_human_typing_preserves_full_email(text_input, monkeypatch):
+    from core import roxy_registration as shared
+    state, element, _ = text_input
+    monkeypatch.setattr(shared, "_browser_actions_enabled", lambda: True)
+    monkeypatch.setattr(shared, "_human_scroll_to", Mock())
+    monkeypatch.setattr(shared, "_human_click", Mock())
+    monkeypatch.setattr(shared, "human_delay", Mock())
+    monkeypatch.setattr(shared.time, "sleep", Mock())
+    monkeypatch.setattr(shared.random, "random", lambda: 0.5)
+    state.value = "previous@example.com"
+    shared._human_type_text(Mock(), element, "smoke@example.com", clear=True)
+    assert state.value == "smoke@example.com"
+    assert not any("\ue003" in text for text in state.literal_keys)
+
+
+def test_send_keys_select_all_and_backspace_are_real_keys(text_input):
+    from selenium.webdriver.common.keys import Keys
+    state, element, _ = text_input
+    element.send_keys("previous@example.com")
+    element.send_keys(Keys.CONTROL, "a")
+    element.send_keys(Keys.BACKSPACE)
+    element.send_keys("replacement@example.com")
+    assert state.value == "replacement@example.com"
+    assert "Backspace" in state.chords
+    assert not any("\ue003" in text for text in state.literal_keys)
+
+
+def test_send_keys_ordinary_words_are_not_keyboard_shortcuts(text_input):
+    state, element, _ = text_input
+    element.send_keys("control-command@example.com")
+    assert state.value == "control-command@example.com"
+    assert state.chords == []
+
+
+def test_send_keys_does_not_click_between_chunks(text_input):
+    state, element, _ = text_input
+    element.send_keys("first")
+    element.send_keys("second")
+    target = element.locator if element.locator is not None else element.handle
+    target.click.assert_not_called()
+    assert state.value == "firstsecond"
 
 
 @pytest.fixture
