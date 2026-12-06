@@ -17,8 +17,12 @@ HTML = b"""<!doctype html><title>Camoufox smoke</title>
 <input id="email" type="email" name="username" autocomplete="email"><input id="password" type="password">
 <button id="submit" onclick="document.title='clicked'">Go</button>
 <script>
-window.keyEvents = [];
-document.addEventListener('keydown', event => window.keyEvents.push(event.key));
+document.addEventListener('keydown', event => {
+  const root = document.documentElement;
+  const keys = JSON.parse(root.dataset.keyEvents || '[]');
+  keys.push(event.key);
+  root.dataset.keyEvents = JSON.stringify(keys);
+});
 </script>"""
 seen = []
 
@@ -81,7 +85,9 @@ def exercise(headless):
         for chunk in ("chunk", "ed", "@example", ".com"):
             element.send_keys(chunk)
         assert driver.execute_script("return arguments[0].value;", element) == "chunked@example.com"
-        keys = driver.execute_script("return window.keyEvents;")
+        # Camoufox evaluates automation scripts in an isolated JS world.
+        # DOM attributes remain shared with the page's keyboard listener.
+        keys = driver.execute_script("return JSON.parse(document.documentElement.dataset.keyEvents || '[]');")
         assert "Backspace" in keys and "Control" in keys and "m" in keys
         assert driver.execute_script(
             "return document.querySelector('#email').value.includes('\\ue003');",
