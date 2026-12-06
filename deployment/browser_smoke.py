@@ -11,7 +11,9 @@ from unittest.mock import patch
 from config import camoufox as cfg
 from config import proxy as proxy_cfg
 from core.camoufox_driver import build_camoufox_driver
-from core.roxy_registration import _email_input_value_state, _human_type_text
+from core.roxy_registration import (
+    _email_input_value_state, _human_type_text, _resubmit_signup_password_form,
+)
 
 HTML = b"""<!doctype html><title>Camoufox smoke</title>
 <input id="email" type="email" name="username" autocomplete="email"><input id="password" type="password">
@@ -25,6 +27,90 @@ document.addEventListener('keydown', event => {
 });
 </script>"""
 seen = []
+
+PASSWORD_FORM_HTML = """<!doctype html><title>Password form fixture</title>
+<form id="password-form">
+  <input type="password" value="Test-password123!" required>
+  <button type="button" id="toggle">Show password</button>
+  <button type="submit" id="continue" name="intent" value="continue">Continue</button>
+</form>
+<form id="other"><button type="submit">Other action</button></form>
+<script>
+document.querySelector('#toggle').addEventListener('click', () => {
+  document.documentElement.dataset.toggled = 'true';
+});
+document.querySelector('#password-form').addEventListener('submit', event => {
+  event.preventDefault();
+  document.documentElement.dataset.submitted =
+    event.submitter ? event.submitter.id : 'no-submitter';
+});
+</script>"""
+
+
+def exercise_password_form(driver):
+    """Use real DOM submission semantics; never navigate to an account service."""
+    def fixture(change=""):
+        driver.page.set_content(PASSWORD_FORM_HTML)
+        if change:
+            driver.execute_script(change)
+
+    def submitted():
+        return driver.execute_script("return document.documentElement.dataset.submitted || '';")
+
+    fixture()
+    result = _resubmit_signup_password_form(driver)
+    assert result.get("ok"), result
+    assert submitted() == "continue"
+    assert driver.execute_script("return document.documentElement.dataset.toggled || '';") == ""
+    # A button with no type is a submit button under HTML rules.
+    fixture("document.querySelector('#continue').removeAttribute('type');")
+    assert _resubmit_signup_password_form(driver).get("ok")
+    assert submitted() == "continue"
+    # Honor associated controls outside the form; ignore another form's button.
+    fixture("""
+      const button = document.querySelector('#continue');
+      button.setAttribute('form', 'password-form');
+      document.body.appendChild(button);
+    """)
+    assert _resubmit_signup_password_form(driver).get("ok")
+    assert submitted() == "continue"
+    for change in (
+        "document.querySelector('#continue').disabled = true;",
+        "document.querySelector('#continue').setAttribute('aria-disabled', 'true');",
+        "document.querySelector('#continue').style.display = 'none';",
+        """const fieldset = document.createElement('fieldset');
+           fieldset.disabled = true;
+           document.querySelector('#password-form').appendChild(fieldset);
+           fieldset.appendChild(document.querySelector('#continue'));""",
+    ):
+        fixture(change)
+        assert _resubmit_signup_password_form(driver)["reason"] == "submit_unavailable"
+        assert submitted() == ""
+    fixture("""
+      const error = document.createElement('div');
+      error.setAttribute('role', 'alert');
+      error.textContent = 'Server rejected submission';
+      document.body.appendChild(error);
+    """)
+    assert _resubmit_signup_password_form(driver)["reason"] == "page_errors"
+    assert submitted() == ""
+    fixture("document.querySelector('input').value = '';")
+    assert _resubmit_signup_password_form(driver)["reason"] == "empty_password"
+    assert submitted() == ""
+    # Without a submit control requestSubmit() still dispatches a validated event.
+    fixture("document.querySelector('#continue').remove();")
+    assert _resubmit_signup_password_form(driver).get("ok")
+    assert submitted() == "no-submitter"
+    fixture("document.querySelector('#password-form').requestSubmit = undefined;")
+    assert _resubmit_signup_password_form(driver).get("ok")
+    assert submitted() == "continue"
+    fixture("""
+      document.querySelector('#continue').remove();
+      document.querySelector('#password-form').requestSubmit = undefined;
+    """)
+    assert _resubmit_signup_password_form(driver)["reason"] == "missing_submit_api"
+    assert submitted() == ""
+    print("PASSWORD_FORM_OK toggle_first=True validation=True disabled=True errors=True", flush=True)
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
@@ -100,6 +186,7 @@ def exercise(headless):
         assert driver.execute_script("return document.title;") == "clicked"
         assert not hasattr(driver, "execute_cdp_cmd")
         assert "Firefox/" in driver.execute_script("return navigator.userAgent;")
+        exercise_password_form(driver)
         traffic = driver.proxy_transport_snapshot()
         assert traffic["total_bytes"] > 0
         assert opened.raw["driver"] == "camoufox"

@@ -20,6 +20,7 @@ SUITES = [
     "tests/test_registration_email_allocation.py", "tests/test_roxybrowser_id_precision.py",
     "tests/test_roxybrowser_client_retry.py", "tests/test_browser_traffic.py",
     "tests/test_browser_data_saver.py",
+    "tests/test_password_form_recovery.py", "tests/test_remail_client.py",
 ]
 
 

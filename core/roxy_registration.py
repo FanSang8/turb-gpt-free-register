@@ -1702,16 +1702,25 @@ def _resubmit_signup_password_form(driver) -> dict:
         const input = [...document.querySelectorAll('input[type="password"],input[name*="password" i],input[autocomplete="new-password"]')]
           .find(visible);
         const form = input?.closest('form');
-        const button = form ? [...form.querySelectorAll('button[type="submit"],input[type="submit"],button')]
-          .find(el => visible(el) && !el.disabled && String(el.getAttribute('aria-disabled') || '').toLowerCase() !== 'true') : null;
+        // Selector lists follow DOM order: a password visibility toggle may
+        // precede Continue. requestSubmit only accepts an actual submit control.
+        // Use form.elements so controls associated via form="..." also work.
+        const submitters = form ? [...form.elements]
+          .filter(el => el.form === form && el.matches('button,input') && el.type === 'submit') : [];
+        const button = submitters.find(el => visible(el) && !el.matches(':disabled')
+          && String(el.getAttribute('aria-disabled') || '').toLowerCase() !== 'true');
         const errors = [...document.querySelectorAll('[role="alert"],[aria-live="assertive"],[aria-live="polite"],.react-aria-FieldError,[slot="errorMessage"],[class*="error"]')]
           .filter(visible).map(el => (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 10);
         if (!input || !form) return {ok:false, reason:'missing_password_form', url:location.href, errors};
         if (!String(input.value || '')) return {ok:false, reason:'empty_password', url:location.href, errors};
         if (errors.length) return {ok:false, reason:'page_errors', url:location.href, errors};
-        if (typeof form.requestSubmit === 'function') form.requestSubmit(button || undefined);
+        if (submitters.length && !button) return {ok:false, reason:'submit_unavailable', url:location.href};
+        if (typeof form.requestSubmit === 'function') {
+          if (button) form.requestSubmit(button);
+          else form.requestSubmit();
+        }
         else if (button) button.click();
-        else form.submit();
+        else return {ok:false, reason:'missing_submit_api', url:location.href};
         return {ok:true, reason:'form_requestSubmit', url:location.href, valueLength:String(input.value || '').length};
         """) or {"ok": False, "reason": "empty_result"}
     except Exception as exc:
@@ -1990,6 +1999,7 @@ def _fill_password_page_if_present(driver, email: str, timeout: int = 25) -> str
         # 会在 /create-account/password 上查找验证码框。这里给足提交/导航时间。
         wait_end = time.time() + 60
         retried_submit = False
+        retry_result = None
         while time.time() < wait_end:
             if _is_email_verification_page(driver):
                 logger.info("%s 密码提交后已进入邮箱验证码页", _log_prefix(driver))
@@ -2012,6 +2022,8 @@ def _fill_password_page_if_present(driver, email: str, timeout: int = 25) -> str
                 logger.info("%s 密码页点击后仍未跳转，原生表单补交一次：%s", _log_prefix(driver), retry_result)
                 if retry_result.get("reason") == "page_errors":
                     raise RuntimeError(f"密码页提交被页面拒绝: {retry_result}")
+                if not retry_result.get("ok"):
+                    logger.warning("%s 密码表单补交未执行：%s", _log_prefix(driver), retry_result)
             if not _is_signup_password_page(driver):
                 return password
             time.sleep(0.5)
@@ -2020,7 +2032,10 @@ def _fill_password_page_if_present(driver, email: str, timeout: int = 25) -> str
         # 当前 URL/DOM 诊断，避免无意义地刷新密码页三次。
         if _is_signup_password_page(driver):
             current_url = str(getattr(driver, "current_url", "") or "")
-            raise RuntimeError(f"密码提交后仍停留在注册密码页: url={current_url} state={_password_page_state(driver)}")
+            raise RuntimeError(
+                f"密码提交后仍停留在注册密码页: url={current_url} "
+                f"resubmit={retry_result} state={_password_page_state(driver)}"
+            )
         return password
     # 如果已经请求切换到密码方式，不允许在导航竞态中静默进入 OTP 阶段。
     # 最后再读取一次浏览器 URL；已抵达密码路由但 DOM 尚未就绪时明确报错，
