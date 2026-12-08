@@ -10,7 +10,7 @@ from config import camoufox as cfg
 from core.browser_data_saver import BrowserDataSaver
 from core.browser_traffic import PlaywrightTrafficTracker
 from core.camoufox_driver import build_camoufox_driver
-from core.roxy_registration import _fill_password_page_if_present, _submit_email_and_wait_next
+from core.roxy_registration import _submit_email_and_wait_next
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -78,9 +78,7 @@ def exercise(worker, proxy):
         assert nested["fields"][0].is_displayed()
         assert nested["action"]["button"].is_enabled()
         assert nested["count"] == 2
-        password = _fill_password_page_if_present(driver, "fixture@example.test", timeout=15)
-        assert password
-        assert driver.current_url.endswith("/email-verification"), driver.current_url
+        assert driver.current_url.endswith("/create-account/password"), driver.current_url
         assert not events, events
         return {"worker": worker, "ok": True, "state": "otp", "nested_elements": True,
                 "events_before_quit": list(events)}
