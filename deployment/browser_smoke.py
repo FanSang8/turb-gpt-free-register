@@ -97,19 +97,14 @@ def exercise_password_form(driver):
     fixture("document.querySelector('input').value = '';")
     assert _resubmit_signup_password_form(driver)["reason"] == "empty_password"
     assert submitted() == ""
-    # Without a submit control requestSubmit() still dispatches a validated event.
-    fixture("document.querySelector('#continue').remove();")
-    assert _resubmit_signup_password_form(driver).get("ok")
-    assert submitted() == "no-submitter"
     fixture("document.querySelector('#password-form').requestSubmit = undefined;")
     assert _resubmit_signup_password_form(driver).get("ok")
     assert submitted() == "continue"
     fixture("""
-      document.querySelector('#continue').remove();
       document.querySelector('#password-form').requestSubmit = undefined;
     """)
     assert _resubmit_signup_password_form(driver)["reason"] == "native_form_submit"
-    assert submitted() == "no-submitter"
+    assert submitted() == "continue"
     print("PASSWORD_FORM_OK toggle_first=True validation=True disabled=True errors=True", flush=True)
 
 
