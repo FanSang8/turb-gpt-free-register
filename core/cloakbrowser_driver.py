@@ -83,6 +83,19 @@ class CloakElement:
         except Exception:
             return ""
 
+    @property
+    def text(self) -> str:
+        """Selenium-compatible visible text for shared registration helpers."""
+        try:
+            if self.locator is not None:
+                return str(self.locator.inner_text(timeout=1000) or "")
+            return str(self.handle.inner_text() or "")
+        except Exception:
+            try:
+                return str(self._eval("el => el.innerText || el.textContent || ''") or "")
+            except Exception:
+                return ""
+
     def send_keys(self, *values: str) -> None:
         """Append keystrokes, matching Selenium across repeated calls."""
         text = "".join(str(v or "") for v in values)

@@ -58,6 +58,20 @@ def test_script_result_preserves_nested_element_handles():
     scalar.dispose.assert_called_once()
 
 
+@pytest.mark.parametrize("kind", ["locator", "handle"])
+def test_cloak_element_exposes_selenium_text(kind):
+    page = Mock()
+    target = Mock()
+    target.inner_text.return_value = "Resend email"
+    element = (
+        CloakElement(page, locator=target)
+        if kind == "locator"
+        else CloakElement(page, handle=target)
+    )
+    assert element.text == "Resend email"
+    target.inner_text.assert_called_once()
+
+
 @pytest.fixture(params=["locator", "handle"])
 def text_input(request):
     """Model fill replacement versus keyboard insertion and selection."""
