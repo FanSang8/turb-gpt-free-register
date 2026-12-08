@@ -10,15 +10,25 @@ from config import camoufox as cfg
 from core.browser_data_saver import BrowserDataSaver
 from core.browser_traffic import PlaywrightTrafficTracker
 from core.camoufox_driver import build_camoufox_driver
-from core import roxy_registration as shared
-from core.roxy_registration import _submit_email_and_wait_next
+from core.roxy_registration import _fill_password_page_if_present, _submit_email_and_wait_next
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         target = urlsplit(self.path)
-        if "password" in target.path:
-            body = b'<title>Password</title><input type="password" autocomplete="new-password">'
+        if "email-verification" in target.path:
+            body = b'<title>OTP fixture</title><input autocomplete="one-time-code">'
+        elif "password" in target.path:
+            body = b"""<!doctype html><title>Password fixture</title>
+            <form><input type="password" autocomplete="new-password" required>
+            <button type="button">Show password</button>
+            <button type="submit">Continue</button></form>
+            <script>
+            document.querySelector('form').addEventListener('submit', event => {
+              event.preventDefault();
+              location.href = 'http://auth.camoufox.test/email-verification';
+            });
+            </script>"""
         else:
             body = b"""<!doctype html><title>Login fixture</title>
             <form><input type="email" name="username" autocomplete="email">
@@ -40,7 +50,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def exercise(worker, proxy, mode):
+def exercise(worker, proxy):
     events = []
     driver = None
     tracker = None
@@ -51,20 +61,31 @@ def exercise(worker, proxy, mode):
         driver.context.on("close", lambda _: events.append("context_closed"))
         driver.page.on("close", lambda _: events.append("page_closed"))
         driver.page.on("crash", lambda _: events.append("page_crashed"))
-        if mode != "stable_no_tracker":
-            tracker = PlaywrightTrafficTracker(driver.context, label="Navigation probe")
-            saver = BrowserDataSaver(label="Navigation probe")
-            tracker.attach_data_saver(saver)
-            saver.install_playwright(driver.context)
+        tracker = PlaywrightTrafficTracker(driver.context, label="Navigation probe")
+        saver = BrowserDataSaver(label="Navigation probe")
+        tracker.attach_data_saver(saver)
+        saver.install_playwright(driver.context)
         driver.get("http://login.camoufox.test/auth/login")
         result = _submit_email_and_wait_next(
             driver, "fixture@example.test", attempts=1,
         )
         assert result == "password", result
+        nested = driver.execute_script("""return {
+          fields:[document.querySelector('input')],
+          action:{button:document.querySelector('button[type="submit"]')},
+          count:2
+        };""")
+        assert nested["fields"][0].is_displayed()
+        assert nested["action"]["button"].is_enabled()
+        assert nested["count"] == 2
+        password = _fill_password_page_if_present(driver, "fixture@example.test", timeout=15)
+        assert password
+        assert driver.current_url.endswith("/email-verification"), driver.current_url
         assert not events, events
-        return {"worker": worker, "mode": mode, "ok": True, "state": result, "events_before_quit": list(events)}
+        return {"worker": worker, "ok": True, "state": "otp", "nested_elements": True,
+                "events_before_quit": list(events)}
     except Exception as exc:
-        return {"worker": worker, "mode": mode, "ok": False, "error": str(exc)[:1500],
+        return {"worker": worker, "ok": False, "error": str(exc)[:1500],
                 "events_before_quit": list(events)}
     finally:
         if tracker:
@@ -84,34 +105,15 @@ if __name__ == "__main__":
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        original_state = shared._current_email_submit_next_state
-        def check_state(driver):
-            if driver.page.is_closed():
-                raise RuntimeError("probe_page_closed_before_next_state")
-            return original_state(driver)
-
-        def native_submit(driver, email):
-            driver.page.locator('form button[type="submit"]').click()
-            return {"ok": True, "reason": "probe_native_click"}
-
-        results = []
         with patch("core.roxy_registration._has_access_token", return_value=False), \
-             patch("core.roxy_registration.human_delay"), \
-             patch("core.roxy_registration._current_email_submit_next_state", side_effect=check_state):
-            for mode in ("stable_no_tracker", "native_with_tracker"):
-                def run_mode():
-                    with ThreadPoolExecutor(max_workers=2) as pool:
-                        return list(pool.map(
-                            lambda worker: exercise(worker, f"http://127.0.0.1:{server.server_port}", mode),
-                            range(2),
-                        ))
-                if mode == "native_with_tracker":
-                    with patch("core.roxy_registration._submit_email_form_stable", side_effect=native_submit):
-                        results.extend(run_mode())
-                else:
-                    results.extend(run_mode())
+             patch("core.roxy_registration.human_delay"):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(
+                    lambda worker: exercise(worker, f"http://127.0.0.1:{server.server_port}"),
+                    range(2),
+                ))
         print(json.dumps({"results": results}), flush=True)
-        assert all(item["ok"] for item in results if item["mode"] == "native_with_tracker"), results
+        assert all(item["ok"] for item in results), results
     finally:
         server.shutdown()
         server.server_close()

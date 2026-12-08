@@ -264,6 +264,10 @@ def _human_click(driver, el, *, label: str = "") -> None:
     这里改为 CDP 派发鼠标事件；没有 CDP 时再用 JS/原生 click 兜底。
     """
     _human_scroll_to(driver, el)
+    if getattr(driver, "_native_navigation_click", False) is True:
+        human_delay("click")
+        el.click()
+        return
     if not _browser_actions_enabled():
         time.sleep(0.2)
         el.click()
@@ -752,8 +756,10 @@ def _stabilize_email_input_before_submit(driver, email: str) -> dict:
 def _submit_email_form_stable(driver, email: str) -> dict:
     """第一次提交就按“补交成功”的方式执行：稳定 value 后 Enter + DOM click。"""
     try:
-        return driver.execute_script(r"""
+        native_click = getattr(driver, "_native_navigation_click", False) is True
+        result = driver.execute_script(r"""
         const email = String(arguments[0] || '').trim();
+        const nativeClick = arguments[1] === true;
         const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
           && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none'
           && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
@@ -803,6 +809,9 @@ def _submit_email_form_stable(driver, email: str) -> dict:
         input.focus();
 
         submit.scrollIntoView({block:'center', inline:'nearest'});
+        // Return a real element handle before navigation. Camoufox must not
+        // navigate from a callback created in its isolated evaluation world.
+        if (nativeClick) return submit;
 
         // 不要在 execute_script 同步执行 submit.click()：
         // ChromeDriver 会等前端 submit/navigation，Roxy/Chrome 150 上可能卡到 page/script timeout。
@@ -832,7 +841,12 @@ def _submit_email_form_stable(driver, email: str) -> dict:
           submitAttrs: attrText(submit).slice(0, 180),
           url: location.href
         };
-        """, email) or {}
+        """, email, native_click)
+        if native_click and result is not None and not isinstance(result, dict):
+            url = driver.current_url
+            result.click()
+            return {"ok": True, "reason": "native_playwright_submit_click", "url": url}
+        return result or {}
     except Exception as exc:
         return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
 
@@ -860,6 +874,8 @@ def _submit_email_step(driver, email: str | None = None) -> None:
 
 def _recover_email_submit_if_stuck(driver, email: str) -> dict:
     """邮箱提交后停在 /auth/login?email= 且输入框被清空时，补一次原生表单提交。"""
+    if getattr(driver, "_native_navigation_click", False) is True:
+        return _submit_email_form_stable(driver, email)
     try:
         return driver.execute_script(r"""
         const email = String(arguments[0] || '').trim();
@@ -1696,7 +1712,8 @@ def _is_login_password_page(driver) -> bool:
 def _resubmit_signup_password_form(driver) -> dict:
     """密码页点击无跳转时，针对当前密码表单执行一次原生 requestSubmit。"""
     try:
-        return driver.execute_script(r"""
+        native_click = getattr(driver, "_native_navigation_click", False) is True
+        result = driver.execute_script(r"""
         const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
           && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
         const input = [...document.querySelectorAll('input[type="password"],input[name*="password" i],input[autocomplete="new-password"]')]
@@ -1715,6 +1732,10 @@ def _resubmit_signup_password_form(driver) -> dict:
         if (!String(input.value || '')) return {ok:false, reason:'empty_password', url:location.href, errors};
         if (errors.length) return {ok:false, reason:'page_errors', url:location.href, errors};
         if (submitters.length && !button) return {ok:false, reason:'submit_unavailable', url:location.href};
+        if (arguments[0] === true) return {
+          ok:true, reason:'native_submit_target', button, input,
+          url:location.href, valueLength:String(input.value || '').length
+        };
         if (typeof form.requestSubmit === 'function') {
           if (button) form.requestSubmit(button);
           else form.requestSubmit();
@@ -1722,7 +1743,17 @@ def _resubmit_signup_password_form(driver) -> dict:
         else if (button) button.click();
         else return {ok:false, reason:'missing_submit_api', url:location.href};
         return {ok:true, reason:'form_requestSubmit', url:location.href, valueLength:String(input.value || '').length};
-        """) or {"ok": False, "reason": "empty_result"}
+        """, native_click) or {"ok": False, "reason": "empty_result"}
+        if native_click and result.get("ok"):
+            button = result.pop("button", None)
+            input_element = result.pop("input", None)
+            if button is not None:
+                button.click()
+            else:
+                from selenium.webdriver.common.keys import Keys
+                input_element.send_keys(Keys.ENTER)
+            result["reason"] = "native_form_submit"
+        return result
     except Exception as exc:
         return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
 

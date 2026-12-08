@@ -14,6 +14,10 @@ _thread_state = threading.local()
 
 
 class CamoufoxSeleniumDriver(CloakSeleniumDriver):
+    # Navigating from an isolated-world DOM click can crash this Firefox build.
+    # Shared helpers must use Playwright's native input dispatch for this driver.
+    _native_navigation_click = True
+
     def __init__(self, *, manager, **kwargs):
         super().__init__(**kwargs)
         self._manager = manager

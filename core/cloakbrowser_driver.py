@@ -294,6 +294,28 @@ class CloakSeleniumDriver:
         if element is not None:
             return CloakElement(page, handle=element)
         try:
+            # Selenium preserves elements nested in objects/arrays. json_value()
+            # alone serializes those DOM nodes as {}, losing password targets.
+            contains_elements = handle.evaluate("""value => {
+              const seen = new Set();
+              const contains = item => {
+                if (item instanceof Node) return true;
+                if (!item || typeof item !== 'object' || seen.has(item)) return false;
+                seen.add(item);
+                return Object.values(item).some(contains);
+              };
+              return contains(value);
+            }""")
+            if contains_elements is True:
+                is_array = handle.evaluate("value => Array.isArray(value)")
+                properties = handle.get_properties()
+                values = {
+                    key: CloakSeleniumDriver._unwrap_js_result(page, child)
+                    for key, child in properties.items()
+                }
+                if is_array:
+                    return [values[key] for key in sorted(values, key=int)]
+                return values
             return handle.json_value()
         except Exception as exc:
             msg = str(exc)

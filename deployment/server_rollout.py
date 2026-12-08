@@ -124,6 +124,7 @@ def rollout(root, revision, paths):
     # The test containers have no live state, credentials, published ports or job queue.
     run(*common, image, "-m", "pytest", "-q", *SUITES, timeout=240)
     run(*common, image, "deployment/browser_smoke.py", timeout=240)
+    run(*common, image, "deployment/camoufox_navigation_probe.py", timeout=240)
     wait_idle(root)
 
     stamp = time.strftime("%Y%m%d-%H%M%S")

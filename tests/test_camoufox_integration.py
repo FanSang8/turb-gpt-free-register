@@ -7,7 +7,55 @@ import pytest
 from config import camoufox as cfg
 from core import camoufox_driver as backend
 from core import proxy_chain
-from core.cloakbrowser_driver import CloakElement
+from core.cloakbrowser_driver import CloakElement, CloakSeleniumDriver
+
+
+def test_camoufox_click_uses_native_element_dispatch(monkeypatch):
+    from core import roxy_registration as shared
+    driver = Mock(_native_navigation_click=True)
+    element = Mock()
+    monkeypatch.setattr(shared, "_human_scroll_to", Mock())
+    monkeypatch.setattr(shared, "human_delay", Mock())
+    shared._human_click(driver, element)
+    element.click.assert_called_once_with()
+    driver.execute_script.assert_not_called()
+
+
+def test_camoufox_email_submit_clicks_returned_element():
+    from core import roxy_registration as shared
+    driver = Mock(_native_navigation_click=True, current_url="https://fixture.test/login")
+    element = Mock()
+    driver.execute_script.return_value = element
+    result = shared._submit_email_form_stable(driver, "fixture@example.test")
+    assert result["reason"] == "native_playwright_submit_click"
+    assert driver.execute_script.call_args.args[1:] == ("fixture@example.test", True)
+    element.click.assert_called_once_with()
+
+
+def test_script_result_preserves_nested_element_handles():
+    page = Mock()
+    element = Mock()
+    element.as_element.return_value = element
+    scalar = Mock()
+    scalar.as_element.return_value = None
+    scalar.evaluate.return_value = False
+    scalar.json_value.return_value = 2
+    array = Mock()
+    array.as_element.return_value = None
+    array.evaluate.side_effect = [True, True]
+    array.get_properties.return_value = {"0": element}
+    root = Mock()
+    root.as_element.return_value = None
+    root.evaluate.side_effect = [True, False]
+    root.get_properties.return_value = {"fields": array, "count": scalar}
+    result = CloakSeleniumDriver._unwrap_js_result(page, root)
+    assert isinstance(result["fields"][0], CloakElement)
+    assert result["fields"][0].handle is element
+    assert result["count"] == 2
+    element.dispose.assert_not_called()
+    root.dispose.assert_called_once()
+    array.dispose.assert_called_once()
+    scalar.dispose.assert_called_once()
 
 
 @pytest.fixture(params=["locator", "handle"])

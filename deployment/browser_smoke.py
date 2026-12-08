@@ -108,8 +108,8 @@ def exercise_password_form(driver):
       document.querySelector('#continue').remove();
       document.querySelector('#password-form').requestSubmit = undefined;
     """)
-    assert _resubmit_signup_password_form(driver)["reason"] == "missing_submit_api"
-    assert submitted() == ""
+    assert _resubmit_signup_password_form(driver)["reason"] == "native_form_submit"
+    assert submitted() == "no-submitter"
     print("PASSWORD_FORM_OK toggle_first=True validation=True disabled=True errors=True", flush=True)
 
 
