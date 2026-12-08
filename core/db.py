@@ -194,6 +194,8 @@ def _ensure_sqlite() -> None:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_registration_jobs_id ON registration_jobs(id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_registration_jobs_updated ON registration_jobs(updated_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_registration_jobs_root_status ON registration_jobs(CAST(json_extract(payload, '$.root_job_id') AS INTEGER), status, id DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_registration_jobs_batch_status ON registration_jobs(CAST(json_extract(payload, '$.batch_id') AS INTEGER), status, id DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_registration_jobs_type_id ON registration_jobs(json_extract(payload, '$.job_type'), id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_accounts_email_lower ON accounts(account_email_lower(email), id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_email_pool_source_status ON email_pool(source, status, id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_email_pool_email_lower ON email_pool(account_email_lower(email), source, id)")
@@ -3324,6 +3326,9 @@ def _new_job_row(
     job_type: str = "registration",
     parent_job_id: int | None = None,
     root_job_id: int | None = None,
+    batch_id: int | None = None,
+    batch_workers: int | None = None,
+    batch_total: int | None = None,
     retry_attempt: int = 0,
     retry_action: str | None = None,
     email: str | None = None,
@@ -3338,6 +3343,9 @@ def _new_job_row(
         "job_type": job_type,
         "parent_job_id": parent_job_id,
         "root_job_id": root_job_id,
+        "batch_id": batch_id,
+        "batch_workers": int(batch_workers) if batch_workers is not None else None,
+        "batch_total": int(batch_total) if batch_total is not None else None,
         "retry_attempt": int(retry_attempt or 0),
         "retry_action": retry_action,
         "email_source": email_source,
@@ -3400,6 +3408,45 @@ def create_jobs(count: int, email_source: str) -> list[dict]:
     return rows
 
 
+def create_registration_batch(count: int, email_source: str, workers: int) -> tuple[dict, list[dict]]:
+    """一次事务创建一个批次父记录和其子注册任务。"""
+    count = int(count)
+    workers = max(1, int(workers))
+    if count <= 0:
+        return {}, []
+    with _LOCK:
+        _ensure_sqlite()
+        with closing(_sqlite_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for record in conn.execute(
+                "SELECT payload FROM registration_jobs "
+                "WHERE json_extract(payload, '$.job_type')='registration_batch' "
+                "ORDER BY id DESC"
+            ):
+                existing = _registration_batch_summary(conn, json.loads(record["payload"]))
+                if existing.get("status") in ("pending", "running"):
+                    raise ValueError(f"已有注册批次 #{existing['id']} 正在运行")
+            first_id = _allocate_job_ids(conn, count + 1)
+            batch_id = first_id
+            now = datetime.now().isoformat(timespec="microseconds")
+            batch = _new_job_row(
+                [], job_id=batch_id, email_source=email_source,
+                job_type="registration_batch", batch_id=batch_id,
+                batch_workers=workers, batch_total=count,
+            )
+            batch["updated_at"] = now
+            children = []
+            for index in range(count):
+                row = _new_job_row(
+                    [], job_id=first_id + index + 1, email_source=email_source,
+                    batch_id=batch_id, batch_workers=workers, batch_total=count,
+                )
+                row["updated_at"] = now
+                children.append(row)
+            _insert_job_rows(conn, [batch, *children])
+    return batch, children
+
+
 def create_job(email_source: str) -> dict:
     return create_jobs(1, email_source)[0]
 
@@ -3435,6 +3482,9 @@ def create_registration_resume_job(account_id: int, source_job_id: int | None = 
                 job_type='registration_resume', email=account['email'], account_id=account_id,
                 parent_job_id=source_job_id,
                 root_job_id=(source.get('root_job_id') or source['id']) if source else None,
+                batch_id=source.get('batch_id') if source else None,
+                batch_workers=source.get('batch_workers') if source else None,
+                batch_total=source.get('batch_total') if source else None,
                 retry_attempt=int(source.get('retry_attempt') or 0) + 1 if source else 0,
                 retry_action='registration_resume',
             )
@@ -3512,6 +3562,9 @@ def create_retry_job(
             row = _new_job_row(
                 [], job_id=next_id, email_source=email_source, job_type=job_type,
                 parent_job_id=int(source_job_id), root_job_id=root_id,
+                batch_id=source.get('batch_id'),
+                batch_workers=source.get('batch_workers'),
+                batch_total=source.get('batch_total'),
                 retry_attempt=int(attempt) + 1,
                 retry_action='codex' if job_type == 'codex_retry' else 'registration',
                 email=email, account_id=account_id,
@@ -3639,6 +3692,142 @@ def get_jobs_by_ids(job_ids: list[int]) -> list[dict]:
 def get_job(job_id: int) -> dict | None:
     rows = get_jobs_by_ids([job_id])
     return rows[0] if rows else None
+
+
+_BATCH_TERMINAL_STATUSES = ("success", "failed", "stopped", "cancelled")
+_BATCH_ACTIVE_STATUSES = ("pending", "running", "stopping")
+
+
+def _registration_batch_summary(conn: sqlite3.Connection, batch_row: dict) -> dict:
+    batch_id = int(batch_row["id"])
+    counts = {status: 0 for status in (*_BATCH_ACTIVE_STATUSES, *_BATCH_TERMINAL_STATUSES)}
+    children = []
+    for record in conn.execute(
+        "SELECT payload FROM registration_jobs "
+        "WHERE CAST(json_extract(payload, '$.batch_id') AS INTEGER)=? "
+        "AND COALESCE(json_extract(payload, '$.job_type'), 'registration')!='registration_batch' "
+        "ORDER BY id",
+        (batch_id,),
+    ):
+        row = json.loads(record["payload"])
+        status = str(row.get("status") or "unknown")
+        counts[status] = counts.get(status, 0) + 1
+        children.append(row)
+    total = int(batch_row.get("batch_total") or len(children) or 0)
+    if total < len(children):
+        total = len(children)
+    terminal = sum(counts.get(status, 0) for status in _BATCH_TERMINAL_STATUSES)
+    active = sum(counts.get(status, 0) for status in _BATCH_ACTIVE_STATUSES)
+    if total and terminal >= total:
+        if counts.get("failed", 0):
+            status = "failed"
+        elif counts.get("cancelled", 0) and counts.get("success", 0) < total:
+            status = "cancelled"
+        elif counts.get("stopped", 0) and counts.get("success", 0) < total:
+            status = "stopped"
+        else:
+            status = "success"
+    elif active:
+        status = "running"
+    else:
+        status = "pending"
+    out = dict(batch_row)
+    out.update({
+        "status": status,
+        "total": total,
+        "queued": counts.get("pending", 0),
+        "running": counts.get("running", 0) + counts.get("stopping", 0),
+        "success": counts.get("success", 0),
+        "failed": counts.get("failed", 0),
+        "stopped": counts.get("stopped", 0),
+        "cancelled": counts.get("cancelled", 0),
+        "terminal": terminal,
+        "active": active,
+        "progress": round((terminal / total) * 100, 1) if total else 0,
+        "children": len(children),
+        "batch_status": status,
+    })
+    return out
+
+
+def get_registration_batch(batch_id: int) -> dict | None:
+    _ensure_sqlite()
+    with closing(_sqlite_conn()) as conn:
+        record = conn.execute(
+            "SELECT payload FROM registration_jobs WHERE id=? "
+            "AND json_extract(payload, '$.job_type')='registration_batch'",
+            (int(batch_id),),
+        ).fetchone()
+        if not record:
+            return None
+        return _registration_batch_summary(conn, json.loads(record["payload"]))
+
+
+def get_active_registration_batch() -> dict | None:
+    _ensure_sqlite()
+    with closing(_sqlite_conn()) as conn:
+        rows = conn.execute(
+            "SELECT payload FROM registration_jobs "
+            "WHERE json_extract(payload, '$.job_type')='registration_batch' "
+            "ORDER BY id DESC"
+        )
+        for record in rows:
+            summary = _registration_batch_summary(conn, json.loads(record["payload"]))
+            if summary.get("status") in ("pending", "running"):
+                return summary
+    return None
+
+
+def list_registration_batches_page(limit: int = 50, offset: int = 0) -> dict:
+    _ensure_sqlite()
+    limit, offset = max(1, int(limit)), max(0, int(offset or 0))
+    with closing(_sqlite_conn()) as conn, conn:
+        conn.execute("BEGIN")
+        total = int(conn.execute(
+            "SELECT COUNT(*) FROM registration_jobs "
+            "WHERE json_extract(payload, '$.job_type')='registration_batch'"
+        ).fetchone()[0])
+        rows = []
+        for record in conn.execute(
+            "SELECT payload FROM registration_jobs "
+            "WHERE json_extract(payload, '$.job_type')='registration_batch' "
+            "ORDER BY id DESC LIMIT ? OFFSET ?",
+            (limit, offset),
+        ):
+            rows.append(_registration_batch_summary(conn, json.loads(record["payload"])))
+        counts = {}
+        for record in conn.execute(
+            "SELECT payload FROM registration_jobs "
+            "WHERE json_extract(payload, '$.job_type')='registration_batch'"
+        ):
+            status = _registration_batch_summary(conn, json.loads(record["payload"]))["status"]
+            counts[status] = counts.get(status, 0) + 1
+        counts["active"] = counts.get("pending", 0) + counts.get("running", 0)
+        latest = conn.execute(
+            "SELECT COALESCE(MAX(updated_at), '') FROM registration_jobs "
+            "WHERE json_extract(payload, '$.job_type')='registration_batch'"
+        ).fetchone()[0]
+    return {
+        "items": rows, "total": total, "offset": offset, "limit": limit,
+        "revision": f"{total}:{latest}", "status_counts": counts,
+    }
+
+
+def list_registration_batch_children_page(batch_id: int, limit: int = 50, offset: int = 0) -> dict:
+    _ensure_sqlite()
+    limit, offset = max(1, int(limit)), max(0, int(offset or 0))
+    with closing(_sqlite_conn()) as conn, conn:
+        conn.execute("BEGIN")
+        where = (
+            "CAST(json_extract(payload, '$.batch_id') AS INTEGER)=? "
+            "AND COALESCE(json_extract(payload, '$.job_type'), 'registration')!='registration_batch'"
+        )
+        total = int(conn.execute(f"SELECT COUNT(*) FROM registration_jobs WHERE {where}", (int(batch_id),)).fetchone()[0])
+        rows = [json.loads(record["payload"]) for record in conn.execute(
+            f"SELECT payload FROM registration_jobs WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+            (int(batch_id), limit, offset),
+        )]
+    return {"items": rows, "total": total, "offset": offset, "limit": limit}
 
 
 def get_job_retry_context(jobs: list[dict]) -> dict[int, dict]:

@@ -2163,6 +2163,8 @@
 
     <section class="jobs-panel-v2" id="jobsPanelV2" aria-label="注册任务">
       <div class="jobs-toolbar-v2" id="jobsToolbarV2">
+        <button type="button" class="jobs-tb-btn" id="jobsBatchBackV2" hidden title="返回注册批次列表">← 批次列表</button>
+        <span id="jobsBatchTitleV2" class="jobs-tb-field" hidden></span>
         <button type="button" class="jobs-tb-btn jobs-tb-btn--retry" id="btnRetrySelectedJobsV2" disabled title="重试选中的失败、已停止或已取消任务">重试选中</button>
         <button type="button" class="jobs-tb-btn jobs-tb-btn--danger" id="btnDeleteSelectedJobsV2" disabled title="删除选中的非运行中任务，并同时删除对应日志">删除选中</button>
         <button type="button" class="jobs-tb-btn" id="btnCancelPendingV2" title="把所有排队任务标记为已取消">取消全部排队</button>
@@ -2192,13 +2194,14 @@
         <button type="button" class="jobs-tb-btn jobs-tb-btn--primary" id="btnStartV2">开始注册</button>
       </div>
       <div id="regWarnV2"></div>
+      <div id="jobsBatchSummaryV2" hidden></div>
       <div class="jobs-table-v2-wrap">
         <table class="jobs-table-v2">
-          <colgroup>
+          <colgroup id="jobsTableColsV2">
             <col class="col-check"><col class="col-id"><col class="col-status"><col class="col-email">
             <col class="col-time"><col class="col-time"><col class="col-traffic"><col class="col-error"><col class="col-actions">
           </colgroup>
-          <thead>
+          <thead id="jobsTableHeadV2">
             <tr>
               <th class="col-check"><input type="checkbox" id="jobsSelectAllV2" title="全选/取消全选当前页可删除任务"></th>
               <th class="col-id">ID</th>
@@ -2649,6 +2652,11 @@ const OUTLOOK_SELECTED = new Set();
 let JOBS = [];
 let JOBS_TOTAL = 0;
 let JOB_STATUS_COUNTS = {};
+let REGISTRATION_BATCHES = [];
+let REGISTRATION_BATCHES_TOTAL = 0;
+let JOBS_VIEW_MODE = 'batches';
+let CURRENT_BATCH_ID = null;
+let CURRENT_BATCH = null;
 let jobsRenderSignature = '';
 const JOB_SELECTED = new Set();
 let activeLogJob = null, logTimer = null, jobsTimer = null;
@@ -2896,14 +2904,11 @@ async function loadSummary() {
 async function startRegistrationFromInputs(countEl, workersEl, startBtn) {
   const count = parseInt((countEl?.value || '1'), 10);
   const workers = parseInt((workersEl?.value || '3'), 10);
-  const activeCount = Number(JOB_STATUS_COUNTS.active || 0);
-  if (activeCount > 0) {
-    const ok = confirm(
-      `当前任务表里已有 ${activeCount} 个任务在跑或排队，` +
-      `这次会再加 ${count} 个，合计 ${activeCount + count} 个，确定继续？\n\n` +
-      `（如果只是想跑这 ${count} 个，建议先点"取消所有排队"清掉残留再提交）`
-    );
-    if (!ok) return;
+  if (JOB_STATUS_COUNTS.active > 0 || (REGISTRATION_BATCHES || []).some(b => ['pending','running'].includes(b.status))) {
+    const active = (REGISTRATION_BATCHES || []).find(b => ['pending','running'].includes(b.status));
+    const suffix = active ? `（批次 #${active.id}：${active.success || 0} 成功，${active.failed || 0} 失败，${active.total || 0} 总数）` : '';
+    const warnEl = $('#regWarnV2'); if (warnEl) warnEl.innerHTML = `<div class="banner warn">已有注册批次正在运行，请等待完成后再发起新的批次。${suffix}</div>`;
+    return;
   }
   if (startBtn) startBtn.disabled = true;
   const restoreBtn = () => {
@@ -2913,7 +2918,7 @@ async function startRegistrationFromInputs(countEl, workersEl, startBtn) {
   const b2 = $('#btnStartV2'); if (b2) b2.disabled = true;
   try {
     const r = await api('/api/jobs', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({count, workers}) });
-    const warnHtml = r.warning ? `<div class="banner warn">${esc(r.warning)}（本次并发 ${r.workers || workers}）</div>` : `<div class="banner info">已提交 ${r.submitted} 个任务，本次并发 ${r.workers || workers}</div>`;
+    const warnHtml = r.warning ? `<div class="banner warn">${esc(r.warning)}（本次并发 ${r.workers || workers}）</div>` : `<div class="banner info">已创建批次 #${esc(r.batch?.id || '')}，共 ${r.submitted} 个子任务，并发 ${r.workers || workers}</div>`;
     const warnEl = $('#regWarnV2'); if (warnEl) warnEl.innerHTML = warnHtml;
     const c2 = $('#regCountV2'); if (c2) c2.value = count;
     const w2 = $('#regWorkersV2'); if (w2) w2.value = workers;
@@ -2957,6 +2962,11 @@ function bindJobsBodyEvents(bodyEl) {
     retryJob(parseInt(retryBtn.dataset.retryJob, 10), retryBtn);
   });
   bodyEl.addEventListener('click', (e) => {
+    const batchBtn = e.target.closest('[data-open-batch]');
+    if (batchBtn) {
+      openRegistrationBatch(Number(batchBtn.dataset.openBatch));
+      return;
+    }
     const logBtn = e.target.closest('[data-log-job]');
     if (logBtn) {
       openLog(parseInt(logBtn.dataset.logJob, 10));
@@ -3000,6 +3010,8 @@ function bindJobsBodyEvents(bodyEl) {
   if (cancelV2) cancelV2.addEventListener('click', () => cancelAllPendingJobs(cancelV2));
   const refreshV2 = $('#btnRefreshJobsV2');
   if (refreshV2) refreshV2.addEventListener('click', refreshJobs);
+  const backV2 = $('#jobsBatchBackV2');
+  if (backV2) backV2.addEventListener('click', showRegistrationBatches);
 
   function stepInputNumber(inputId, delta) {
     const el = document.getElementById(inputId);
@@ -3022,7 +3034,67 @@ function bindJobsBodyEvents(bodyEl) {
   bindJobsBodyEvents($('#jobsBodyV2'));
 })();
 
+function setJobsTableMode(mode) {
+  const cols = $('#jobsTableColsV2');
+  const head = $('#jobsTableHeadV2');
+  const back = $('#jobsBatchBackV2');
+  const title = $('#jobsBatchTitleV2');
+  const summary = $('#jobsBatchSummaryV2');
+  const childMode = mode === 'children';
+  const bulkRetry = $('#btnRetrySelectedJobsV2');
+  const bulkDelete = $('#btnDeleteSelectedJobsV2');
+  if (bulkRetry) bulkRetry.hidden = !childMode;
+  if (bulkDelete) bulkDelete.hidden = !childMode;
+  if (back) back.hidden = !childMode;
+  if (title) {
+    title.hidden = !childMode;
+    title.textContent = childMode && CURRENT_BATCH_ID ? `批次 #${CURRENT_BATCH_ID} 子任务` : '';
+  }
+  if (summary) summary.hidden = childMode;
+  if (cols) {
+    cols.innerHTML = childMode
+      ? '<col class="col-check"><col class="col-id"><col class="col-status"><col class="col-email"><col class="col-time"><col class="col-time"><col class="col-traffic"><col class="col-error"><col class="col-actions">'
+      : '<col class="col-id"><col class="col-status"><col class="col-small"><col class="col-small"><col class="col-small"><col class="col-small"><col class="col-small"><col class="col-small"><col class="col-small"><col class="col-time"><col class="col-actions">';
+  }
+  if (head) {
+    head.innerHTML = childMode
+      ? `<tr><th class="col-check"><input type="checkbox" id="jobsSelectAllV2" title="全选/取消全选当前页可删除任务"></th><th class="col-id">ID</th><th class="col-status">状态</th><th class="col-email">邮箱</th><th class="col-time">开始</th><th class="col-time">完成</th><th class="col-traffic">流量</th><th class="col-error">错误</th><th class="col-actions">操作</th></tr>`
+      : `<tr><th class="col-id">批次</th><th class="col-status">状态</th><th class="col-small">总数</th><th class="col-small">并发</th><th class="col-small">排队</th><th class="col-small">注册中</th><th class="col-small">成功</th><th class="col-small">失败</th><th class="col-small">进度</th><th class="col-time">创建时间</th><th class="col-actions">操作</th></tr>`;
+  }
+  const nextSelectAll = $('#jobsSelectAllV2');
+  if (nextSelectAll && childMode) {
+    nextSelectAll.addEventListener('change', (e) => syncJobsSelectAll(e.target.checked), { once: true });
+  }
+}
+
+function renderRegistrationBatches() {
+  setJobsTableMode('batches');
+  const body = $('#jobsBodyV2');
+  if (!body) return;
+  body.innerHTML = (REGISTRATION_BATCHES || []).map(b => `
+    <tr class="batch-row" data-open-batch="${esc(b.id)}" style="cursor:pointer;">
+      <td class="col-id">#${esc(b.id)}</td>
+      <td class="col-status">${pillV2(b.status)}</td>
+      <td class="col-small">${esc(b.total)}</td>
+      <td class="col-small">${esc(b.workers || '-')}</td>
+      <td class="col-small">${esc(b.queued)}</td>
+      <td class="col-small">${esc(b.running)}</td>
+      <td class="col-small">${esc(b.success)}</td>
+      <td class="col-small">${esc(b.failed)}</td>
+      <td class="col-small">${esc(b.progress)}%</td>
+      <td class="col-time">${esc(formatDateTime(b.created_at))}</td>
+      <td class="col-actions"><button type="button" class="jobs-tb-btn" data-open-batch="${esc(b.id)}">查看子任务</button></td>
+    </tr>`).join('') || '<tr><td colspan="11" style="text-align:center;color:#909399;padding:28px;">暂无注册批次</td></tr>';
+  updateJobsSelectionUi([]);
+  _renderPager('jobs', REGISTRATION_BATCHES_TOTAL);
+}
+
 function renderJobs() {
+  if (JOBS_VIEW_MODE === 'batches') {
+    renderRegistrationBatches();
+    return;
+  }
+  setJobsTableMode('children');
   const total = JOBS_TOTAL;
   const rows = JOBS;
   const bodyV2 = $('#jobsBodyV2');
@@ -3066,13 +3138,17 @@ function renderJobs() {
 function updateJobsSelectionUi(pageRows = null) {
   const bulkBtnV2 = $('#btnDeleteSelectedJobsV2');
   const bulkRetryBtnV2 = $('#btnRetrySelectedJobsV2');
-  if (bulkBtnV2) bulkBtnV2.disabled = JOB_SELECTED.size === 0;
-  if (bulkRetryBtnV2) bulkRetryBtnV2.disabled = JOB_SELECTED.size === 0;
+  if (bulkBtnV2) bulkBtnV2.disabled = JOBS_VIEW_MODE !== 'children' || JOB_SELECTED.size === 0;
+  if (bulkRetryBtnV2) bulkRetryBtnV2.disabled = JOBS_VIEW_MODE !== 'children' || JOB_SELECTED.size === 0;
 
   if (!pageRows) pageRows = JOBS;
   const selectableIds = pageRows.filter(j => !['running','stopping'].includes(j.status)).map(j => Number(j.id));
   const checkedCount = selectableIds.filter(id => JOB_SELECTED.has(id)).length;
   const cbAll = document.getElementById('jobsSelectAllV2');
+  if (JOBS_VIEW_MODE !== 'children') {
+    if (cbAll) { cbAll.checked = false; cbAll.indeterminate = false; cbAll.disabled = true; }
+    return;
+  }
   if (cbAll) {
     cbAll.checked = selectableIds.length > 0 && checkedCount === selectableIds.length;
     cbAll.indeterminate = checkedCount > 0 && checkedCount < selectableIds.length;
@@ -3083,20 +3159,47 @@ function updateJobsSelectionUi(pageRows = null) {
 async function refreshJobs() {
   try {
     const p = PAGERS.jobs;
-    const res = await api(`/api/jobs?paged=1&page=${encodeURIComponent(p.page)}&page_size=${encodeURIComponent(p.size)}`);
+    const endpoint = JOBS_VIEW_MODE === 'children'
+      ? `/api/registration-batches/${encodeURIComponent(CURRENT_BATCH_ID)}/jobs?page=${encodeURIComponent(p.page)}&page_size=${encodeURIComponent(p.size)}`
+      : `/api/registration-batches?page=${encodeURIComponent(p.page)}&page_size=${encodeURIComponent(p.size)}`;
+    const res = await api(endpoint);
     const nextJobs = res.items || [];
     JOBS_TOTAL = Number(res.total || nextJobs.length || 0);
     JOB_STATUS_COUNTS = res.status_counts || {};
+    if (JOBS_VIEW_MODE === 'children') {
+      CURRENT_BATCH = res.batch || CURRENT_BATCH;
+    } else {
+      REGISTRATION_BATCHES = nextJobs;
+      REGISTRATION_BATCHES_TOTAL = JOBS_TOTAL;
+    }
     const totalPages = Math.max(1, Math.ceil(JOBS_TOTAL / p.size));
     if (p.page > totalPages) { p.page = totalPages; return refreshJobs(); }
     const nextSignature = JSON.stringify({items: nextJobs, total: JOBS_TOTAL, status_counts: JOB_STATUS_COUNTS, page: p.page, size: p.size});
-    JOBS = nextJobs;
-    if (nextSignature !== jobsRenderSignature) {
+    JOBS = JOBS_VIEW_MODE === 'children' ? nextJobs : [];
+    if (JOBS_VIEW_MODE !== 'children' || nextSignature !== jobsRenderSignature) {
       jobsRenderSignature = nextSignature;
       renderJobs();
     }
     loadSummary();
   } catch(e) {}
+}
+
+async function openRegistrationBatch(batchId) {
+  CURRENT_BATCH_ID = Number(batchId);
+  CURRENT_BATCH = null;
+  JOBS_VIEW_MODE = 'children';
+  JOB_SELECTED.clear();
+  PAGERS.jobs.page = 1;
+  await refreshJobs();
+}
+
+function showRegistrationBatches() {
+  CURRENT_BATCH_ID = null;
+  CURRENT_BATCH = null;
+  JOBS_VIEW_MODE = 'batches';
+  JOB_SELECTED.clear();
+  PAGERS.jobs.page = 1;
+  refreshJobs();
 }
 
 let modalScrollY = 0;

@@ -512,6 +512,48 @@ def submit_registration(count: int = 1, email_source: str | None = None, workers
     return jobs
 
 
+def submit_registration_batch(
+    count: int = 1,
+    email_source: str | None = None,
+    workers: int | None = None,
+) -> dict:
+    """创建一个可聚合展示的注册批次，并把其子任务提交到线程池。"""
+    if email_source is None:
+        from config import email as _email_cfg
+        email_source = _email_cfg.EMAIL_SOURCE
+    with _executor_lock:
+        executor = get_executor(max_workers=workers)
+        effective_workers = get_executor_workers()
+        batch, jobs = db.create_registration_batch(
+            count=count, email_source=email_source, workers=effective_workers,
+        )
+        for job in jobs:
+            try:
+                executor.submit(_run_one_job, job["id"], job["log_file"])
+            except Exception as exc:
+                db.update_job(
+                    int(job["id"]),
+                    status="failed", expected_statuses=("pending",),
+                    error=f"队列提交失败：{type(exc).__name__}: {exc}"[:500],
+                    completed_at=datetime.now().isoformat(timespec="seconds"),
+                )
+                logger.exception("[Service] 注册批次 #%s 子任务 #%s 提交线程池失败", batch["id"], job["id"])
+        latest = {
+            row["id"]: row
+            for row in db.get_jobs_by_ids([int(job["id"]) for job in jobs])
+        }
+        jobs = [latest.get(job["id"], job) for job in jobs]
+    logger.info(
+        "[Service] 已提交注册批次 #%s：%s 个任务，源=%s，workers=%s",
+        batch["id"], count, email_source, effective_workers,
+    )
+    return {
+        "batch": db.get_registration_batch(int(batch["id"])) or batch,
+        "jobs": jobs,
+        "workers": effective_workers,
+    }
+
+
 def submit_registration_resume(account_id: int, workers: int | None = None,
                                source_job_id: int | None = None) -> dict:
     """续注册走正常任务队列/日志/停止控制，数据库按邮箱去重。"""

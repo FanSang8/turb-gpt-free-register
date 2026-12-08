@@ -215,7 +215,7 @@ def _compact_job_for_list(row: dict) -> dict:
         "status": row.get("status"),
     }
     for key in (
-        "parent_job_id", "retry_attempt", "email", "started_at", "completed_at",
+        "job_type", "batch_id", "parent_job_id", "retry_attempt", "email", "started_at", "completed_at",
         "display_status", "retryable", "retry_action", "retry_label",
         "manual_otp_required",
     ):
@@ -230,6 +230,29 @@ def _compact_job_for_list(row: dict) -> dict:
     if isinstance(traffic, dict) and traffic.get("available"):
         # 流量统计只包含字节计数，不带 URL/Header/请求体，可直接随任务列表返回。
         out["network_traffic"] = traffic
+    return out
+
+
+def _compact_batch_for_list(row: dict) -> dict:
+    """注册批次列表摘要；子任务详情仍通过 /api/registration-batches/<id>/jobs 获取。"""
+    out = {
+        "id": row.get("id"),
+        "status": row.get("status") or row.get("batch_status"),
+        "batch_status": row.get("batch_status") or row.get("status"),
+        "total": int(row.get("total") or row.get("batch_total") or 0),
+        "workers": int(row.get("batch_workers") or 0),
+        "queued": int(row.get("queued") or 0),
+        "running": int(row.get("running") or 0),
+        "success": int(row.get("success") or 0),
+        "failed": int(row.get("failed") or 0),
+        "stopped": int(row.get("stopped") or 0),
+        "cancelled": int(row.get("cancelled") or 0),
+        "terminal": int(row.get("terminal") or 0),
+        "progress": float(row.get("progress") or 0),
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
+        "email_source": row.get("email_source"),
+    }
     return out
 
 
@@ -2567,6 +2590,56 @@ def create_app(auth_code: str | None = None) -> Flask:
     # ----------------------------------------------------------
     # 注册任务
     # ----------------------------------------------------------
+    @app.get("/api/registration-batches")
+    def api_registration_batches():
+        page = max(1, request.args.get("page", default=1, type=int) or 1)
+        page_size = max(1, min(100, request.args.get("page_size", default=20, type=int) or 20))
+        result = db.list_registration_batches_page(
+            limit=page_size, offset=(page - 1) * page_size,
+        )
+        active_batch = db.get_active_registration_batch()
+        result.update({
+            "ok": True,
+            "page": page,
+            "page_size": page_size,
+            "items": [_compact_batch_for_list(row) for row in result.get("items") or []],
+            "active_batch": _compact_batch_for_list(active_batch) if active_batch else None,
+        })
+        result["compact"] = True
+        return jsonify(result)
+
+    @app.get("/api/registration-batches/<int:batch_id>")
+    def api_registration_batch(batch_id: int):
+        batch = db.get_registration_batch(batch_id)
+        if not batch:
+            return jsonify({"ok": False, "error": "注册批次不存在"}), 404
+        return jsonify({"ok": True, "batch": _compact_batch_for_list(batch)})
+
+    @app.get("/api/registration-batches/<int:batch_id>/jobs")
+    def api_registration_batch_jobs(batch_id: int):
+        if not db.get_registration_batch(batch_id):
+            return jsonify({"ok": False, "error": "注册批次不存在"}), 404
+        page = max(1, request.args.get("page", default=1, type=int) or 1)
+        page_size = max(1, min(500, request.args.get("page_size", default=20, type=int) or 20))
+        from config import email as _email_cfg
+        manual_otp_required = not bool(getattr(_email_cfg, "USE_EMAIL_SERVICE", True))
+        result = db.list_registration_batch_children_page(
+            batch_id, limit=page_size, offset=(page - 1) * page_size,
+        )
+        rows = result.get("items") or []
+        for row in rows:
+            row["manual_otp_required"] = manual_otp_required
+        svc.enrich_jobs_retry_info(rows)
+        result.update({
+            "ok": True,
+            "page": page,
+            "page_size": page_size,
+            "items": [_compact_job_for_list(row) for row in rows],
+            "batch": _compact_batch_for_list(db.get_registration_batch(batch_id) or {}),
+            "compact": True,
+        })
+        return jsonify(result)
+
     @app.get("/api/jobs")
     def api_jobs():
         limit = request.args.get("limit", default=100, type=int)
@@ -2612,6 +2685,17 @@ def create_app(auth_code: str | None = None) -> Flask:
         except (TypeError, ValueError):
             return jsonify({"ok": False, "error": "workers 非法"}), 400
 
+        active_batch = db.get_active_registration_batch()
+        if active_batch:
+            return jsonify({
+                "ok": False,
+                "error": (
+                    f"已有注册批次 #{active_batch['id']} 正在运行，"
+                    "请等待当前批次结束后再发起新的批次。"
+                ),
+                "active_batch": _compact_batch_for_list(active_batch),
+            }), 409
+
         # 提交前先确认池里有足够可用邮箱，给前端一个温和提示（不阻断）
         from config import push_to_api as _push_cfg
         if _push_cfg.REGISTER_PUSH_ONLY:
@@ -2635,11 +2719,15 @@ def create_app(auth_code: str | None = None) -> Flask:
                     "ok": False,
                     "error": "手动模式建议每次只跑 1 个任务（同一 REGISTER_EMAIL）。请把数量设为 1。",
                 }), 400
-            jobs = svc.submit_registration(count=count, workers=workers)
+            try:
+                result = svc.submit_registration_batch(count=count, workers=workers)
+            except ValueError as exc:
+                return jsonify({"ok": False, "error": str(exc)}), 409
             return jsonify({
                 "ok": True,
-                "submitted": len(jobs),
-                "jobs": jobs,
+                "submitted": len(result["jobs"]),
+                "batch": _compact_batch_for_list(result["batch"]),
+                "jobs": result["jobs"],
                 "warning": f"手动 OTP 模式：将使用 {reg_email}；验证码请在任务页提交",
                 "workers": workers,
             })
@@ -2769,8 +2857,18 @@ def create_app(auth_code: str | None = None) -> Flask:
             warning = ""
             if pool.get("available", 0) < count:
                 warning = f"可用邮箱仅 {pool.get('available', 0)} 个，少于任务数 {count}，不足的会失败"
-        jobs = svc.submit_registration(count=count, workers=workers)
-        return jsonify({"ok": True, "submitted": len(jobs), "jobs": jobs, "warning": warning, "workers": workers})
+        try:
+            result = svc.submit_registration_batch(count=count, workers=workers)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 409
+        return jsonify({
+            "ok": True,
+            "submitted": len(result["jobs"]),
+            "batch": _compact_batch_for_list(result["batch"]),
+            "jobs": result["jobs"],
+            "warning": warning,
+            "workers": workers,
+        })
 
     @app.get("/api/manual-otp/waiting")
     def api_manual_otp_waiting():
