@@ -61,7 +61,10 @@ def active_jobs(root):
         raise RuntimeError("Expected live database is missing")
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=10) as conn:
         return conn.execute(
-            "SELECT COUNT(*) FROM registration_jobs WHERE status IN ('pending','running','stopping')",
+            "SELECT COUNT(*) FROM registration_jobs "
+            "WHERE status IN ('pending','running','stopping') "
+            "AND COALESCE(json_extract(payload, '$.job_type'), 'registration') "
+            "!= 'registration_batch'",
         ).fetchone()[0]
 
 
