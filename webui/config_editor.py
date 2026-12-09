@@ -207,6 +207,10 @@ EDITABLE_FIELDS = [
         "key": "CAMOUFOX_KEEP_BROWSER_OPEN", "file": "camoufox.py", "type": "bool", "group": "Camoufox",
         "label": "保留 Camoufox 浏览器", "help": "调试时保留到此工作线程的下次 Camoufox 任务；仅推送模式始终关闭",
     },
+    {
+        "key": "CAMOUFOX_PROXY_MAX_ATTEMPTS", "file": "camoufox.py", "type": "int", "group": "Camoufox",
+        "label": "代理失败最大尝试次数", "help": "登录页打开前代理连接失败时，最多切换代理重试的总次数",
+    },
 
     # ---- Browser Use Cloud ----
     {

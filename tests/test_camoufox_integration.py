@@ -377,6 +377,41 @@ def test_shared_flow_failure_releases_mail_and_closes(flow, monkeypatch):
     flow.driver.quit.assert_called_once()
 
 
+def test_camoufox_rotates_proxy_before_email_submit(monkeypatch):
+    from core import camoufox_registration as registration
+
+    monkeypatch.setattr(registration, "_proxy_candidates", lambda proxy, max_attempts: ["proxy-a", "proxy-b"])
+    run = Mock(side_effect=[
+        {
+            "success": False, "email": "allocated@example.test",
+            "error": "Error: Page.goto: NS_ERROR_NET_RESET",
+            "proxy_retryable": True,
+        },
+        {"success": True, "email": "allocated@example.test"},
+    ])
+    monkeypatch.setattr(registration, "run_browser_registration", run)
+    result = registration.run_camoufox_registration(
+        None, "Test", "1990-01-01",
+    )
+
+    assert result["success"] is True
+    assert [call.kwargs["proxy"] for call in run.call_args_list] == ["proxy-a", "proxy-b"]
+    assert run.call_args_list[1].kwargs["email"] == "allocated@example.test"
+    assert result["proxy_attempt"] == 2
+
+
+def test_shared_flow_marks_transient_startup_failure_retryable(flow, monkeypatch):
+    monkeypatch.setattr(flow.shared, "ephemeral_registration", lambda: True)
+    flow.driver.get.side_effect = RuntimeError("Page.goto: NS_ERROR_NET_RESET")
+    result = flow.shared.run_browser_registration(
+        "test@example.test", "Test", "1990-01-01",
+        driver_builder=flow.builder, label="Camoufox", supports_codex=False,
+        retry_proxy_on_startup=True,
+    )
+    assert result["success"] is False
+    assert result["proxy_retryable"] is True
+
+
 def test_browser_closes_when_data_saver_cleanup_fails(flow, monkeypatch):
     monkeypatch.setattr(flow.shared, "ephemeral_registration", lambda: True)
     flow.shared.BrowserDataSaver.return_value.stop.side_effect = RuntimeError("cleanup failed")
@@ -394,6 +429,7 @@ def test_webui_and_reload_expose_settings():
     assert "config.camoufox" in config._RELOADABLE_SUBMODULES
     fields = {field["key"]: field for field in EDITABLE_FIELDS}
     assert fields["CAMOUFOX_HEADLESS"]["group"] == "Camoufox"
+    assert fields["CAMOUFOX_PROXY_MAX_ATTEMPTS"]["type"] == "int"
     assert any(item["value"] == "camoufox" for item in fields["REGISTRATION_DRIVER"]["choices"])
 
 

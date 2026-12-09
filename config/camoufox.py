@@ -8,6 +8,7 @@ CAMOUFOX_USE_PROXY: bool = True
 CAMOUFOX_LOCALE: str = ""
 CAMOUFOX_TIMEOUT: int = 90
 CAMOUFOX_KEEP_BROWSER_OPEN: bool = False
+CAMOUFOX_PROXY_MAX_ATTEMPTS: int = 3
 
 apply_env_overrides(globals(), {
     "CAMOUFOX_HEADLESS": "bool",
@@ -17,4 +18,5 @@ apply_env_overrides(globals(), {
     "CAMOUFOX_LOCALE": "str",
     "CAMOUFOX_TIMEOUT": "int",
     "CAMOUFOX_KEEP_BROWSER_OPEN": "bool",
+    "CAMOUFOX_PROXY_MAX_ATTEMPTS": "int",
 })

@@ -27,6 +27,25 @@ from core.roxy_registration import (  # noqa: F401
 logger = logging.getLogger(__name__)
 
 
+def _is_transient_proxy_error(exc: BaseException) -> bool:
+    """识别浏览器启动/首屏导航阶段可安全换代理重试的错误。"""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in text for marker in (
+        "ns_error_net_reset",
+        "err_proxy",
+        "proxyerror",
+        "proxy error",
+        "tunnel connection failed",
+        "connection reset",
+        "connection refused",
+        "connection timed out",
+        "timed out",
+        "targetclosederror",
+        "browser has been closed",
+        "page, context or browser has been closed",
+    ))
+
+
 def run_cloak_registration(
     email: str | None,
     name: str,
@@ -48,6 +67,7 @@ def run_browser_registration(
     email, name, birthday, proxy=None, otp_code=None, batch_dir=None,
     on_email_acquired=None, *, driver_builder, keep_browser_open=False,
     label="Cloak", metadata_key="cloakbrowser", supports_codex=True,
+    retry_proxy_on_startup=False,
 ) -> dict:
     """Shared page workflow; each invocation owns its driver and settings."""
     prefix = f"[{label}注册]"
@@ -58,6 +78,7 @@ def run_browser_registration(
     traffic_tracker: PlaywrightTrafficTracker | None = None
     data_saver: BrowserDataSaver | None = None
     network_traffic: dict | None = None
+    email_submitted = False
     try:
         driver, opened = driver_builder(proxy=proxy)
         try:
@@ -92,6 +113,7 @@ def run_browser_registration(
             attempts=3,
             email_supplier=_email_supplier_after_input,
         )
+        email_submitted = True
         _check_manual_stop()
 
         # 如果邮箱提交后直接进入验证码页，也尝试点击“使用密码继续”进入密码创建页；
@@ -246,6 +268,11 @@ def run_browser_registration(
             "email": email,
             "network_traffic": network_traffic,
             "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+            "proxy_retryable": bool(
+                retry_proxy_on_startup
+                and not email_submitted
+                and (driver is None or _is_transient_proxy_error(exc))
+            ),
         }
     finally:
         if traffic_tracker is not None:
