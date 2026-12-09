@@ -5,12 +5,18 @@ import logging
 import sys
 import threading
 import uuid
+from contextlib import nullcontext
 
 from config import camoufox as _cfg
 from core.cloakbrowser_driver import CloakOpenResult, CloakSeleniumDriver
 
 logger = logging.getLogger(__name__)
 _thread_state = threading.local()
+# Camoufox's GeoIP bootstrap writes a shared MMDB file under its cache
+# directory.  The bootstrap is process-wide, while browser sessions may still
+# run concurrently after startup.  Serializing only this short critical
+# section prevents two workers from racing on the same temporary file.
+_CAMOUFOX_GEOIP_START_LOCK = threading.Lock()
 
 
 class CamoufoxSeleniumDriver(CloakSeleniumDriver):
@@ -91,8 +97,14 @@ def build_camoufox_driver(proxy: str | None = None):
                 options["proxy"]["password"] = parsed.password
         logger.info("[Camoufox] 启动 Firefox：headless=%s geoip=%s proxy=%s",
                     options["headless"], options["geoip"], bool(proxy_url))
-        manager = Camoufox(**options)
-        browser = manager.__enter__()
+        startup_guard = (
+            _CAMOUFOX_GEOIP_START_LOCK
+            if options["geoip"]
+            else nullcontext()
+        )
+        with startup_guard:
+            manager = Camoufox(**options)
+            browser = manager.__enter__()
         entered = True
         context = browser.new_context()
         page = context.new_page()

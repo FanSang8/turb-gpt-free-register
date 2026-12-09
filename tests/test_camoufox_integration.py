@@ -1,4 +1,6 @@
 import sys
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -191,6 +193,47 @@ def test_pool_and_manager_lifetime(runtime, monkeypatch):
     driver.quit()
     runtime.manager.__exit__.assert_called_once_with(None, None, None)
     runtime.relay.close.assert_called_once()
+
+
+def test_geoip_startup_is_serialized(runtime, monkeypatch):
+    """Concurrent workers must not race Camoufox's shared GeoIP cache."""
+    monkeypatch.setattr(cfg, "CAMOUFOX_GEOIP", True)
+    runtime.opener.return_value = ("", None)
+    active = 0
+    max_active = 0
+    state_lock = threading.Lock()
+
+    def enter():
+        nonlocal active, max_active
+        with state_lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.03)
+        with state_lock:
+            active -= 1
+        return Mock()
+
+    runtime.manager.__enter__.side_effect = enter
+    drivers = []
+    errors = []
+
+    def worker():
+        try:
+            driver, _ = backend.build_camoufox_driver("")
+            drivers.append(driver)
+        except BaseException as exc:  # pragma: no cover - assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert max_active == 1
+    for driver in drivers:
+        driver.quit()
 
 
 @pytest.mark.parametrize("phase", ["launch", "context", "page"])
