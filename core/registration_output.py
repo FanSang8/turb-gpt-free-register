@@ -107,13 +107,16 @@ def deliver_registration(result: dict, output: RegistrationOutput) -> dict:
     security_error = security_failure is not None
     if security_error:
         result["platform_oauth"] = dict(security_failure)
+    fallback_failure_kinds = {"timeout", "transport"}
     blocked = security_error or any(
-        m.get("status") == "failed" and m.get("failure_kind") != "timeout" for m in evidence
+        m.get("status") == "failed" and m.get("failure_kind") not in fallback_failure_kinds
+        for m in evidence
     )
     if authorization_failed:
         blocked = blocked or not (
             isinstance(oauth_meta, dict) and oauth_meta.get("status") == "failed"
-            and oauth_meta.get("ok") is False and oauth_meta.get("failure_kind") == "timeout"
+            and oauth_meta.get("ok") is False
+            and oauth_meta.get("failure_kind") in fallback_failure_kinds
         )
     if blocked:
         reason = "OAuth 身份或安全校验失败，未推送" if security_error else "OAuth 授权未确认，未推送"

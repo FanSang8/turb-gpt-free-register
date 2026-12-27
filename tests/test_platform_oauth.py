@@ -139,6 +139,43 @@ def test_protocol_session_continues_oauth_without_password_login(monkeypatch):
     assert all("/authorize/continue" not in call["url"] for call in session.post_calls)
 
 
+def test_protocol_oauth_handles_email_otp_then_exchanges_callback(monkeypatch):
+    otp_url = "https://auth.openai.com/email-verification"
+    callback = "https://platform.openai.com/auth/callback?code=code-otp-proto&state=state-otp-proto"
+    access_token = _jwt(_claims("user@example.test"))
+    session = _ProtocolSession(
+        _Response(302, headers={"Location": otp_url}),
+        _Response(200, {
+            "access_token": access_token,
+            "refresh_token": "refresh-otp-proto",
+            "id_token": _jwt({"email": "user@example.test"}),
+        }),
+    )
+    monkeypatch.setattr(platform_oauth, "create_platform_oauth_request", lambda email: {
+        "authorize_url": "https://auth.openai.com/api/accounts/authorize?state=state-otp-proto",
+        "state": "state-otp-proto",
+        "code_verifier": "verifier-otp-proto",
+        "redirect_uri": platform_oauth.PLATFORM_REDIRECT_URI,
+    })
+    monkeypatch.setattr("core.email_provider.wait_for_otp", lambda *a, **kw: "654321")
+    monkeypatch.setattr(
+        "core.openai_auth.validate_email_otp",
+        lambda session, code, sentinel=None, so=None: {
+            "continue_url": callback,
+        },
+    )
+    monkeypatch.setattr(
+        "config.openai_protocol.SEND_SENTINEL_ON_EMAIL_OTP_VALIDATE", False
+    )
+
+    tokens = platform_oauth.authorize_platform_in_protocol_session(
+        session, "user@example.test", excluded_otp_codes={"032374"}
+    )
+
+    assert tokens["refresh_token"] == "refresh-otp-proto"
+    assert session.post_calls[0]["json"]["code"] == "code-otp-proto"
+
+
 @pytest.mark.parametrize("access_email", ["other@example.test", "user@example.test"])
 def test_token_exchange_rejects_email_mismatch(access_email):
     session = _ProtocolSession(
@@ -233,6 +270,223 @@ def test_playwright_flow_captures_callback_request_without_relogin(monkeypatch):
 
     assert tokens["code"] == "code-pw"
     assert tokens["verifier"] == "verifier-pw"
+    assert "request" not in page.handlers
+
+
+def test_resolve_browser_oauth_proxy_uses_transport_relay():
+    target = "socks5h://user:pass@proxy.example:1080"
+    relay = "http://127.0.0.1:32123"
+    oauth_proxy, recorded_proxy = platform_oauth.resolve_browser_oauth_proxy({
+        "proxy": relay,
+        "proxy_pool_target": target,
+    })
+    assert oauth_proxy == relay
+    assert recorded_proxy == target
+
+    oauth_proxy, recorded_proxy = platform_oauth.resolve_browser_oauth_proxy({
+        "proxy_transport": relay,
+        "proxy_pool_target": target,
+    })
+    assert oauth_proxy == relay
+    assert recorded_proxy == target
+
+    oauth_proxy, recorded_proxy = platform_oauth.resolve_browser_oauth_proxy({
+        "proxy": "",
+        "proxy_pool_target": "",
+    })
+    assert oauth_proxy == ""
+    assert recorded_proxy is None
+
+
+def test_ssl_error_is_transport_and_other_errors_stay_other():
+    from curl_cffi.requests.exceptions import SSLError as CurlSSLError
+
+    assert platform_oauth.oauth_error_metadata(
+        CurlSSLError("wrong version number")
+    )["failure_kind"] == "transport"
+    assert platform_oauth.oauth_error_metadata(
+        platform_oauth.PlatformOAuthError("timeout in text")
+    )["failure_kind"] == "other"
+
+
+def test_platform_oauth_otp_ignores_registration_code(monkeypatch):
+    codes = iter(["032374", "032374", "654321"])
+    monkeypatch.setattr("core.email_provider.wait_for_otp", lambda *a, **kw: next(codes))
+    monkeypatch.setattr(platform_oauth.time, "sleep", lambda *_: None)
+
+    code = platform_oauth._wait_for_oauth_otp(
+        "user@example.test",
+        after_ts=platform_oauth.time.time(),
+        used_codes={"032374"},
+        deadline=platform_oauth.time.time() + 10,
+    )
+
+    assert code == "654321"
+
+
+def test_selenium_oauth_handles_email_otp_then_exchanges_callback(monkeypatch):
+    otp_url = "https://auth.openai.com/email-verification"
+    callback = "https://platform.openai.com/auth/callback?code=code-otp-sel&state=state-otp-sel"
+
+    class Input:
+        def __init__(self):
+            self.value = ""
+
+        def is_displayed(self):
+            return True
+
+        def is_enabled(self):
+            return True
+
+        def clear(self):
+            self.value = ""
+
+        def click(self):
+            pass
+
+        def send_keys(self, value):
+            self.value += value
+
+    class Button:
+        def __init__(self, driver):
+            self.driver = driver
+
+        def is_displayed(self):
+            return True
+
+        def is_enabled(self):
+            return True
+
+        def click(self):
+            self.driver.current_url = callback
+
+    class Driver:
+        capabilities = {}
+        window_handles = []
+
+        def __init__(self):
+            self.current_url = "https://chatgpt.com/"
+            self.get_urls = []
+            self.input = Input()
+            self.button = Button(self)
+
+        def get(self, url):
+            self.get_urls.append(url)
+            self.current_url = otp_url
+
+        def execute_script(self, script, *args):
+            if "document.body" in script:
+                return "OpenAI Platform 检查你的收件箱 验证码"
+            return []
+
+        def find_elements(self, by, selector):
+            if str(selector).startswith("input"):
+                return [self.input]
+            if str(selector).startswith("button"):
+                return [self.button]
+            return []
+
+    driver = Driver()
+    monkeypatch.setattr(platform_oauth, "create_platform_oauth_request", lambda email: {
+        "authorize_url": "https://auth.openai.com/api/accounts/authorize?state=state-otp-sel",
+        "state": "state-otp-sel",
+        "code_verifier": "verifier-otp-sel",
+        "redirect_uri": platform_oauth.PLATFORM_REDIRECT_URI,
+    })
+    monkeypatch.setattr("core.email_provider.wait_for_otp", lambda *a, **kw: "654321")
+    exchange = lambda code, verifier, **kwargs: {
+        "access_token": "at", "refresh_token": "rt", "id_token": "id",
+        "email": kwargs.get("email", ""), "code": code, "verifier": verifier,
+    }
+    monkeypatch.setattr(platform_oauth, "exchange_platform_code", exchange)
+
+    tokens = platform_oauth.authorize_platform_in_selenium(
+        driver, "user@example.test", proxy="http://127.0.0.1:32123",
+        excluded_otp_codes={"111111"},
+    )
+
+    assert driver.input.value == "654321"
+    assert tokens["code"] == "code-otp-sel"
+    assert tokens["verifier"] == "verifier-otp-sel"
+
+
+def test_playwright_oauth_handles_email_otp_then_exchanges_callback(monkeypatch):
+    otp_url = "https://auth.openai.com/email-verification"
+    callback = "https://platform.openai.com/auth/callback?code=code-otp-pw&state=state-otp-pw"
+
+    class Item:
+        def __init__(self, page, selector):
+            self.page = page
+            self.selector = selector
+            self.value = ""
+
+        def is_visible(self):
+            return True
+
+        def is_enabled(self):
+            return True
+
+        def fill(self, value):
+            self.value = value
+
+        def click(self, timeout=None):
+            if self.selector.startswith("button"):
+                self.page.url = callback
+
+    class Locator:
+        def __init__(self, page, selector):
+            self.page = page
+            self.selector = selector
+
+        def count(self):
+            return 1 if self.selector.startswith(("input", "button")) else 0
+
+        def nth(self, index):
+            return Item(self.page, self.selector)
+
+    class Page:
+        def __init__(self):
+            self.url = "https://chatgpt.com/"
+            self.handlers = {}
+            self.filled = []
+
+        def locator(self, selector):
+            return Locator(self, selector)
+
+        def on(self, event, handler):
+            self.handlers[event] = handler
+
+        def remove_listener(self, event, handler):
+            self.handlers.pop(event, None)
+
+        def goto(self, url, **kwargs):
+            self.url = otp_url
+
+        def evaluate(self, script):
+            return []
+
+    page = Page()
+    context = SimpleNamespace(pages=[page], on=lambda *a, **k: None, remove_listener=lambda *a, **k: None)
+    monkeypatch.setattr(platform_oauth, "create_platform_oauth_request", lambda email: {
+        "authorize_url": "https://auth.openai.com/api/accounts/authorize?state=state-otp-pw",
+        "state": "state-otp-pw",
+        "code_verifier": "verifier-otp-pw",
+        "redirect_uri": platform_oauth.PLATFORM_REDIRECT_URI,
+    })
+    monkeypatch.setattr("core.email_provider.wait_for_otp", lambda *a, **kw: "777777")
+    exchange = lambda code, verifier, **kwargs: {
+        "access_token": "at", "refresh_token": "rt", "id_token": "id",
+        "email": kwargs.get("email", ""), "code": code, "verifier": verifier,
+    }
+    monkeypatch.setattr(platform_oauth, "exchange_platform_code", exchange)
+
+    tokens = platform_oauth.authorize_platform_in_playwright(
+        page, context, "user@example.test", proxy="http://127.0.0.1:32123",
+        excluded_otp_codes={"111111"},
+    )
+
+    assert tokens["code"] == "code-otp-pw"
+    assert tokens["verifier"] == "verifier-otp-pw"
     assert "request" not in page.handlers
 
 

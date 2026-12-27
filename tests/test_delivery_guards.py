@@ -3,6 +3,7 @@ import threading
 from unittest.mock import Mock
 
 import pytest
+from curl_cffi.requests.exceptions import SSLError as CurlSSLError
 
 import main
 from config import push_to_api as cfg
@@ -43,6 +44,7 @@ def test_security_errors_not_timeouts(url):
 @pytest.mark.parametrize("make_error,kind", [
     (lambda: oauth.OAuthDeadlineExceeded("deadline"), "timeout"),
     (lambda: TimeoutError("deadline"), "timeout"),
+    (lambda: CurlSSLError("TLS wrong version"), "transport"),
     (lambda: oauth.OAuthSecurityError("timeout"), "security"),
     (lambda: oauth.PlatformOAuthError("timeout"), "other"),
     (lambda: RuntimeError("timeout"), "other"),
@@ -69,6 +71,25 @@ def test_unconfirmed_authorization_never_sends(monkeypatch, meta):
     assert result["success"] is False
     assert "未推送" in result["error"]
     assert not ctx.account
+
+
+def test_transport_failure_falls_back_to_websession_at(monkeypatch):
+    send = Mock(return_value={"ok": True, "status": "success", "message": "added=1"})
+    monkeypatch.setattr(remote, "push_account", send)
+    release = Mock()
+    monkeypatch.setattr("core.email_provider.release_email", release)
+    failure = oauth.oauth_error_metadata(CurlSSLError("TLS wrong version"))
+    with output.registration_output() as ctx:
+        capture(failure)
+        result = output.deliver_registration({"success": True}, ctx)
+
+    send.assert_called_once()
+    kwargs = send.call_args.kwargs
+    assert kwargs["access_token"] == "dummy"
+    assert kwargs["refresh_token"] is None
+    assert kwargs["id_token"] is None
+    assert result["success"] is True
+    assert result["platform_oauth"]["failure_kind"] == "transport"
 
 
 @pytest.mark.parametrize("ephemeral", [True, False])

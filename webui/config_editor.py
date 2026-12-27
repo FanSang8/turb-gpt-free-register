@@ -40,7 +40,7 @@ EDITABLE_FIELDS = [
     },
     {
         "key": "PLATFORM_OAUTH_ENABLED", "file": "push_to_api.py", "type": "bool", "group": "账号推送",
-        "label": "需要 platform OAuth RT", "help": "默认关闭。开关只影响新建批次，排队和运行中的任务沿用创建时的设置。开启后授权失败则自动回退并推送 Web Session AT。",
+        "label": "需要 platform OAuth RT", "help": "默认关闭。开关只影响新建批次，排队和运行中的任务沿用创建时的设置。开启后需要邮箱验证码时自动取码；超时或网络失败时自动回退并推送 Web Session AT，身份/安全校验失败时不推送。",
     },
     {
         "key": "PLATFORM_OAUTH_TIMEOUT", "file": "push_to_api.py", "type": "int", "group": "账号推送",

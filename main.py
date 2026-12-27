@@ -748,6 +748,8 @@ def _run_registration(
             "ok": True,
             "message": "PLATFORM_OAUTH_ENABLED=False",
         }
+        existing_otp = locals().get("current_otp")
+        oauth_excluded_codes = {existing_otp} if existing_otp else None
         if oauth_enabled():
             from core.platform_oauth import (
                 attempt_platform_oauth,
@@ -755,7 +757,9 @@ def _run_registration(
             )
             logger.info("[PlatformOAuth] 使用已登录注册会话继续授权：%s", email)
             platform_tokens, platform_oauth = attempt_platform_oauth(
-                lambda: authorize_platform_in_protocol_session(session, email)
+                lambda: authorize_platform_in_protocol_session(
+                    session, email, excluded_otp_codes=oauth_excluded_codes
+                )
             )
             if platform_tokens:
                 access_token = platform_tokens["access_token"]

@@ -1,6 +1,6 @@
 # Turb GPT Free Register
 
-默认采用注册后推送模式，不保存新注册账号凭证。可开启“需要 platform OAuth RT”，注册完成后复用当前已登录会话继续走 platform OAuth（PKCE），优先使用 OAuth 返回的 AT/RT 推送，失败时自动回退 Web Session AT。请先配置推送 URL 和 Key。
+默认采用注册后推送模式，不保存新注册账号凭证。可开启“需要 platform OAuth RT”，注册完成后复用当前已登录会话继续走 platform OAuth（PKCE），需要时自动接邮箱验证码，优先使用 OAuth 返回的 AT/RT 推送，超时或网络失败时自动回退 Web Session AT。请先配置推送 URL 和 Key。
 Remail 采购、主/子地址分配和订单恢复已迁入，使用方式见
 [注册推送配置](docs/registration-push.md)。
 

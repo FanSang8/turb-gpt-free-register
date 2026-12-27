@@ -5,8 +5,9 @@
 不退出当前登录会话，直接在同一会话里继续发起 platform OAuth（PKCE），最终拿到
 platform access token、refresh token 和 id token，再关闭本轮创建的浏览器环境并
 同步推送到接收服务。不提交密码、不重新登录，也不设置强制重登的 `max_age=0`。
-成功取得 OAuth AT/RT 后使用 OAuth 令牌；OAuth 未取得 RT 时自动回退并推送
-websession AT。关闭该开关时保持旧逻辑，只取 websession AT。无论开关状态，
+如果 OAuth 阶段要求邮箱验证码，会自动从本次任务邮箱获取新验证码并继续授权。
+成功取得 OAuth AT/RT 后使用 OAuth 令牌；OAuth 超时或网络传输失败时自动回退并推送
+websession AT，身份或回调安全校验失败时不推送。关闭该开关时保持旧逻辑，只取 websession AT。无论开关状态，
 都跳过 Codex 自动授权、注册后停留和后台套餐查询。新账号的 AT、RT、TOTP 不进入
 本地账号库或任务记录；已有账号数据不做自动删除。
 
@@ -44,7 +45,7 @@ REGISTER_PLATFORM_OAUTH_ENABLED。修改开关只影响新批次；同批排队�
 
 开启 `PLATFORM_OAUTH_ENABLED` 且 OAuth 成功时，`access_token` 为 platform OAuth
 返回的 AT，`refresh_token` 用于接收端后续刷新，`id_token` 在服务端返回时一并推送。
-OAuth 未取得 RT 时自动回退为只推送 websession AT，不携带 OAuth 的 RT/ID Token。
+OAuth 超时或网络传输失败时自动回退为只推送 websession AT，不携带 OAuth 的 RT/ID Token。
 非 Remail 来源为 `source_type=web`。`PUSH_API_INCLUDE_PROXY` 默认 `true`，
 兼容原有行为：注册代理存在时增加 `proxy` 字段。设为 `false`，或在
 WebUI“账号推送”关闭“推送携带代理”，推送时会完全省略 `proxy` 字段，

@@ -493,7 +493,11 @@ class RegistrationChainTests(unittest.TestCase):
                    return_value=oauth_tokens) as oauth:
             result = self.run_registration()
         self.assertTrue(result['success'])
-        oauth.assert_called_once_with(p['BrowserSession'].return_value, 'a@example.com')
+        oauth.assert_called_once_with(
+            p['BrowserSession'].return_value,
+            'a@example.com',
+            excluded_otp_codes={'123456'},
+        )
         kwargs = p['save_account_data'].call_args.kwargs
         self.assertEqual(kwargs['access_token'], 'platform-at')
         self.assertEqual(kwargs['extra']['refresh_token'], 'platform-rt')

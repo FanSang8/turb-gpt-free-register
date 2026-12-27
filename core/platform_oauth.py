@@ -59,11 +59,14 @@ def oauth_success_metadata(tokens: dict) -> dict:
 
 def oauth_error_metadata(exc: Exception) -> dict:
     message = f"{type(exc).__name__}: {str(exc)}".replace("\r", " ").replace("\n", " ")
+    type_names = {cls.__name__ for cls in type(exc).__mro__}
     # Never infer a timeout from untrusted exception text or a remote error description.
     if isinstance(exc, OAuthSecurityError):
         kind = "security"
-    elif isinstance(exc, (OAuthDeadlineExceeded, TimeoutError)):
+    elif isinstance(exc, (OAuthDeadlineExceeded, TimeoutError)) or "Timeout" in type_names:
         kind = "timeout"
+    elif type_names & {"SSLError", "ConnectionError", "ProxyError", "RequestException", "CurlError"}:
+        kind = "transport"
     else:
         kind = "other"
     return {"status": "failed", "ok": False, "failure_kind": kind, "message": message[:360]}
@@ -203,14 +206,35 @@ def _normalize_flow_url(value: str) -> str:
 
 
 def _normalize_exchange_proxy(proxy: str | None) -> str | None:
-    """只复用可被 BrowserSession 使用的代理；云端浏览器的伪代理标识回退代理池。"""
-    raw = str(proxy or "").strip()
-    if not raw:
+    """只复用可被 BrowserSession 使用的代理；空字符串表示显式直连。"""
+    if proxy is None:
         return None
+    raw = str(proxy).strip()
+    if not raw:
+        return ""
     parsed = urlparse(raw)
     if parsed.scheme in ("http", "https", "socks5", "socks5h") and parsed.hostname:
         return raw
     return None
+
+
+def resolve_browser_oauth_proxy(raw, fallback_proxy: str | None = None) -> tuple[str | None, str | None]:
+    """返回 (换 token 使用的实际代理, 记录/推送用的目标代理)。
+
+    Camoufox/Cloak 的 raw["proxy"] 是实际传输代理或本地中继，可能仍在运行；
+    raw["proxy_pool_target"] 是原始目标代理，只适合作为账号元数据保存。
+    """
+    info = raw if isinstance(raw, dict) else {}
+    recorded = str(info.get("proxy_pool_target") or fallback_proxy or "").strip() or None
+    if "proxy" in info:
+        transport = info.get("proxy")
+    elif info.get("proxy_transport"):
+        transport = info.get("proxy_transport")
+    else:
+        transport = recorded
+    if transport is None:
+        return None, recorded
+    return str(transport).strip(), recorded
 
 
 def exchange_platform_code(
@@ -335,17 +359,88 @@ def _extract_protocol_callback(session, current: str, referer: str) -> str:
     raise PlatformOAuthError(f"platform OAuth 未完成，停在 {host}{path}")
 
 
-def authorize_platform_in_protocol_session(session, email: str) -> dict:
+def _complete_protocol_oauth_otp(
+    session,
+    email: str,
+    *,
+    used_codes: set[str],
+    otp_after_ts: float,
+    deadline: float,
+) -> str:
+    from config import openai_protocol as protocol_cfg
+    from core.openai_auth import (
+        EmailOtpInvalidError,
+        build_sentinel_header,
+        request_sentinel_token,
+        validate_email_otp,
+    )
+    from core.protocol_registration import resend_registration_otp, step_info
+
+    for attempt in range(1, 4):
+        code = _wait_for_oauth_otp(
+            email,
+            after_ts=otp_after_ts,
+            used_codes=used_codes,
+            deadline=deadline,
+        )
+        used_codes.add(code)
+        sentinel_header = None
+        so_header = None
+        if bool(getattr(protocol_cfg, "SEND_SENTINEL_ON_EMAIL_OTP_VALIDATE", False)):
+            challenge = request_sentinel_token(session, "email_otp_validate")
+            sentinel_header, so_header = build_sentinel_header(
+                session, challenge, "email_otp_validate"
+            )
+        try:
+            data = validate_email_otp(session, code, sentinel_header, so_header)
+        except EmailOtpInvalidError:
+            if attempt >= 3:
+                raise
+            resend_registration_otp(session, existing=True)
+            otp_after_ts = time.time()
+            continue
+        _, next_url = step_info(data)
+        if not next_url:
+            raise PlatformOAuthError("platform OAuth 邮箱验证码通过后缺少继续地址")
+        return _normalize_flow_url(next_url)
+    raise PlatformOAuthError("platform OAuth 邮箱验证码连续失败")
+
+
+def authorize_platform_in_protocol_session(
+    session,
+    email: str,
+    *,
+    excluded_otp_codes=None,
+) -> dict:
     """在已登录的 BrowserSession 中走 platform OAuth；不提交密码。"""
+    from config import push_to_api as push_cfg
+
     grant = create_platform_oauth_request(email)
     current = _normalize_flow_url(grant["authorize_url"])
     referer = "https://chatgpt.com/"
+    oauth_started_at = time.time()
+    used_otp_codes = {
+        str(code).strip() for code in (excluded_otp_codes or ()) if str(code).strip()
+    }
+    deadline = time.time() + max(
+        10, int(getattr(push_cfg, "PLATFORM_OAUTH_TIMEOUT", 90) or 90)
+    )
     for _ in range(24):
         if _is_platform_callback(current):
             code = extract_platform_callback_code(current, grant["state"])
+            logger.info("[PlatformOAuth] callback captured, state_match=True, exchanging code")
             return exchange_platform_code(
                 code, grant["code_verifier"], session=session, email=email
             )
+        if _is_email_verification_url(current):
+            current = _complete_protocol_oauth_otp(
+                session,
+                email,
+                used_codes=used_otp_codes,
+                otp_after_ts=oauth_started_at,
+                deadline=deadline,
+            )
+            continue
         previous = current
         current = _extract_protocol_callback(session, current, referer)
         referer = previous
@@ -409,8 +504,6 @@ def _callback_from_selenium(driver) -> str:
 
 
 def _click_oauth_continue_selenium(driver) -> bool:
-    from selenium.webdriver.common.by import By
-
     selectors = [
         "//button[contains(., 'Allow')]",
         "//button[contains(., 'Authorize')]",
@@ -418,6 +511,19 @@ def _click_oauth_continue_selenium(driver) -> bool:
         "//button[contains(., 'Select')]",
         "//button[contains(., 'Use workspace')]",
         "//button[contains(., 'Confirm')]",
+        "//button[contains(., 'Permitir')]",
+        "//button[contains(., 'Autorizar')]",
+        "//button[contains(., 'Continuar')]",
+        "//button[contains(., 'Seleccionar')]",
+        "//button[contains(., 'Confirmar')]",
+        "//button[contains(., 'Autoriser')]",
+        "//button[contains(., 'Continuer')]",
+        "//button[contains(., 'Sélectionner')]",
+        "//button[contains(., 'Confirmer')]",
+        "//button[contains(., 'Zulassen')]",
+        "//button[contains(., 'Weiter')]",
+        "//button[contains(., 'Auswählen')]",
+        "//button[contains(., 'Bestätigen')]",
         "//button[contains(., '允许')]",
         "//button[contains(., '授权')]",
         "//button[contains(., '继续')]",
@@ -432,7 +538,7 @@ def _click_oauth_continue_selenium(driver) -> bool:
     ]
     for selector in selectors:
         try:
-            elements = driver.find_elements(By.XPATH, selector)
+            elements = driver.find_elements("xpath", selector)
         except Exception:
             continue
         for element in elements[:3]:
@@ -445,6 +551,8 @@ def _click_oauth_continue_selenium(driver) -> bool:
                 try:
                     element.click()
                 except Exception:
+                    if getattr(driver, "_native_navigation_click", False) is True:
+                        continue
                     driver.execute_script("arguments[0].click();", element)
                 return True
             except Exception:
@@ -475,6 +583,209 @@ def _is_login_page(url: str) -> bool:
     )
 
 
+_OTP_INPUT_SELECTORS = (
+    'input[autocomplete="one-time-code"]',
+    'input[name="code"]',
+    'input[name="otp"]',
+    'input[inputmode="numeric"]',
+    'input[placeholder*="验证码"]',
+    'input[placeholder*="code" i]',
+    'input[aria-label*="code" i]',
+    'input[aria-label*="验证码"]',
+    '//input[@type="text" or @type="tel" or @type="number"]',
+)
+_OTP_SUBMIT_SELECTORS_SELENIUM = (
+    'button[type="submit"]',
+    'button[data-dd-action-name="Continue"]',
+    "//button[normalize-space(.)='Continue' or normalize-space(.)='继续' or normalize-space(.)='Continuar' "
+    "or normalize-space(.)='Continuer' or normalize-space(.)='Weiter' or normalize-space(.)='Продолжить' "
+    "or normalize-space(.)='続行']",
+)
+_OTP_RESEND_SELECTORS_SELENIUM = (
+    "//button[contains(., 'Resend') or contains(., '重新发送') or contains(., 'Reenviar') "
+    "or contains(., 'Renvoyer') or contains(., 'Erneut senden') or contains(., '再送信')]",
+)
+_OTP_SUBMIT_SELECTORS_PLAYWRIGHT = (
+    'button[type="submit"]',
+    'button[data-dd-action-name="Continue"]',
+    "button:text-is('Continue')",
+    "button:text-is('继续')",
+    "button:text-is('Continuar')",
+    "button:text-is('Continuer')",
+    "button:text-is('Weiter')",
+    "button:text-is('Продолжить')",
+    "button:text-is('続行')",
+)
+_OTP_RESEND_SELECTORS_PLAYWRIGHT = (
+    "button:has-text('Resend')",
+    "button:has-text('重新发送')",
+    "button:has-text('Reenviar')",
+    "button:has-text('Renvoyer')",
+    "button:has-text('Erneut senden')",
+    "button:has-text('再送信')",
+)
+
+
+def _is_email_verification_url(url: str) -> bool:
+    try:
+        parsed = urlparse(str(url or ""))
+    except Exception:
+        return False
+    if parsed.hostname != "auth.openai.com":
+        return False
+    path = parsed.path.rstrip("/") or "/"
+    return (
+        "email-verification" in path
+        or path in ("/email-otp", "/email-otp-verification")
+        or path.endswith("/email-otp")
+    )
+
+
+def _first_visible_selenium(driver, selectors):
+    for selector in selectors:
+        by = "xpath" if selector.startswith("//") else "css selector"
+        try:
+            elements = driver.find_elements(by, selector)
+        except Exception:
+            continue
+        for element in list(elements or [])[:8]:
+            try:
+                if element.is_displayed() and element.is_enabled():
+                    return element
+            except Exception:
+                continue
+    return None
+
+
+def _is_email_verification_page_selenium(driver, current_url: str) -> bool:
+    if _is_email_verification_url(current_url):
+        return True
+    try:
+        host = urlparse(str(current_url or "")).hostname
+    except Exception:
+        host = ""
+    if host not in ("auth.openai.com", "platform.openai.com"):
+        return False
+    try:
+        text = str(driver.execute_script(
+            "return document.body ? (document.body.innerText || document.body.textContent || '') : '';"
+        ) or "")
+    except Exception:
+        text = ""
+    markers = (
+        "check your inbox", "verification code", "código de verificación",
+        "verificar tu correo", "检查你的收件箱", "验证码", "認証コード",
+        "確認コード", "code de vérification", "bestätigungscode", "código",
+    )
+    if not any(marker in text.casefold() for marker in markers):
+        return False
+    return _first_visible_selenium(driver, _OTP_INPUT_SELECTORS) is not None
+
+
+def _fill_and_submit_oauth_otp_selenium(driver, code: str) -> bool:
+    input_element = _first_visible_selenium(driver, _OTP_INPUT_SELECTORS)
+    if input_element is None:
+        return False
+    try:
+        input_element.clear()
+    except Exception:
+        pass
+    try:
+        input_element.click()
+    except Exception:
+        pass
+    try:
+        input_element.send_keys(str(code))
+    except Exception:
+        try:
+            driver.execute_script(
+                "const el=arguments[0], value=arguments[1];"
+                "const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;"
+                "if(setter) setter.call(el,value); else el.value=value;"
+                "el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:value}));"
+                "el.dispatchEvent(new Event('change',{bubbles:true}));",
+                input_element,
+                str(code),
+            )
+        except Exception:
+            return False
+    button = _first_visible_selenium(driver, _OTP_SUBMIT_SELECTORS_SELENIUM)
+    if button is None:
+        return False
+    try:
+        button.click()
+    except Exception:
+        if getattr(driver, "_native_navigation_click", False) is True:
+            return False
+        try:
+            driver.execute_script("arguments[0].click();", button)
+        except Exception:
+            return False
+    return True
+
+
+def _click_resend_oauth_otp_selenium(driver) -> bool:
+    button = _first_visible_selenium(driver, _OTP_RESEND_SELECTORS_SELENIUM)
+    if button is None:
+        return False
+    try:
+        button.click()
+        return True
+    except Exception:
+        if getattr(driver, "_native_navigation_click", False) is True:
+            return False
+        try:
+            driver.execute_script("arguments[0].click();", button)
+            return True
+        except Exception:
+            return False
+
+
+def _wait_after_oauth_otp_selenium(driver, deadline: float, max_wait: float = 12.0) -> bool:
+    end = min(deadline, time.time() + max_wait)
+    while time.time() < end:
+        if _callback_from_selenium(driver):
+            return True
+        try:
+            current = str(getattr(driver, "current_url", "") or "")
+        except Exception:
+            current = ""
+        if current and not _is_email_verification_page_selenium(driver, current):
+            return True
+        time.sleep(0.35)
+    return False
+
+
+def _wait_for_oauth_otp(email: str, *, after_ts: float, used_codes: set[str], deadline: float) -> str:
+    from core.email_provider import wait_for_otp
+    from core.task_control import check_stop_requested
+
+    last_code = ""
+    while True:
+        check_stop_requested()
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise OAuthDeadlineExceeded("等待 platform OAuth 邮箱验证码超时")
+        try:
+            code = str(wait_for_otp(
+                email,
+                after_ts=after_ts,
+                max_wait=max(1, int(min(60, remaining))),
+            ) or "").strip()
+        except Exception as exc:
+            if time.time() >= deadline - 1.0:
+                raise OAuthDeadlineExceeded("等待 platform OAuth 邮箱验证码超时") from exc
+            raise
+        if code and code not in used_codes:
+            return code
+        last_code = code or last_code
+        if deadline - time.time() <= 0:
+            raise OAuthDeadlineExceeded(
+                f"等待 platform OAuth 新验证码超时: {last_code or '-'}"
+            )
+        time.sleep(0.5)
+
+
 def authorize_platform_in_selenium(
     driver,
     email: str,
@@ -482,6 +793,7 @@ def authorize_platform_in_selenium(
     proxy: str | None = None,
     timeout: int = 90,
     label: str = "Browser",
+    excluded_otp_codes=None,
 ) -> dict:
     """在 Roxy/Cloak 当前 Selenium 标签页里继续授权并捕获 platform 回调。"""
     from core.task_control import check_stop_requested
@@ -489,6 +801,12 @@ def authorize_platform_in_selenium(
     grant = create_platform_oauth_request(email)
     prefix = f"[{label}][PlatformOAuth]"
     logger.info("%s 使用当前注册会话继续授权：%s", prefix, email)
+    oauth_started_at = time.time()
+    otp_after_ts = oauth_started_at
+    used_otp_codes = {
+        str(code).strip() for code in (excluded_otp_codes or ()) if str(code).strip()
+    }
+    otp_attempts = 0
     check_stop_requested()
     try:
         driver.get(grant["authorize_url"])
@@ -502,6 +820,7 @@ def authorize_platform_in_selenium(
         callback = _callback_from_selenium(driver)
         if callback:
             code = extract_platform_callback_code(callback, grant["state"])
+            logger.info("%s callback captured, state_match=True, exchanging code", prefix)
             return exchange_platform_code(
                 code, grant["code_verifier"], proxy=proxy, email=email
             )
@@ -516,6 +835,32 @@ def authorize_platform_in_selenium(
             logger.debug("%s 当前 URL: %s", prefix, _url_for_log(current))
         if _is_login_page(current):
             raise PlatformOAuthError("当前注册会话未被 platform OAuth 接受，跳转到了登录页")
+        if _is_email_verification_page_selenium(driver, current):
+            if otp_attempts >= 3:
+                raise PlatformOAuthError("platform OAuth 邮箱验证码连续失败")
+            if otp_attempts:
+                _click_resend_oauth_otp_selenium(driver)
+                otp_after_ts = time.time()
+                logger.info("%s 已点击重新发送邮箱验证码", prefix)
+            logger.info(
+                "%s 检测到邮箱验证码页，等待 platform OAuth 新验证码：%s（第 %s/3 次）",
+                prefix, email, otp_attempts + 1,
+            )
+            code = _wait_for_oauth_otp(
+                email,
+                after_ts=otp_after_ts,
+                used_codes=used_otp_codes,
+                deadline=deadline,
+            )
+            used_otp_codes.add(code)
+            if not _fill_and_submit_oauth_otp_selenium(driver, code):
+                raise PlatformOAuthError(
+                    "platform OAuth 验证码页存在，但找不到验证码输入框或继续按钮"
+                )
+            otp_attempts += 1
+            logger.info("%s 已提交 platform OAuth 邮箱验证码，等待继续", prefix)
+            _wait_after_oauth_otp_selenium(driver, deadline)
+            continue
         if _is_oauth_consent_page(current):
             _click_oauth_continue_selenium(driver)
         time.sleep(0.35)
@@ -569,6 +914,19 @@ def _click_oauth_continue_playwright(page) -> bool:
         "button:has-text('Select')",
         "button:has-text('Use workspace')",
         "button:has-text('Confirm')",
+        "button:has-text('Permitir')",
+        "button:has-text('Autorizar')",
+        "button:has-text('Continuar')",
+        "button:has-text('Seleccionar')",
+        "button:has-text('Confirmar')",
+        "button:has-text('Autoriser')",
+        "button:has-text('Continuer')",
+        "button:has-text('Sélectionner')",
+        "button:has-text('Confirmer')",
+        "button:has-text('Zulassen')",
+        "button:has-text('Weiter')",
+        "button:has-text('Auswählen')",
+        "button:has-text('Bestätigen')",
         "button:has-text('允许')",
         "button:has-text('授权')",
         "button:has-text('继续')",
@@ -594,6 +952,92 @@ def _click_oauth_continue_playwright(page) -> bool:
     return False
 
 
+def _first_visible_playwright(page, selectors):
+    for selector in selectors:
+        try:
+            locator = page.locator(selector)
+            count = min(int(locator.count()), 8)
+        except Exception:
+            continue
+        for index in range(count):
+            item = locator.nth(index)
+            try:
+                if item.is_visible() and item.is_enabled():
+                    return item
+            except Exception:
+                continue
+    return None
+
+
+def _is_email_verification_page_playwright(page, current_url: str) -> bool:
+    if _is_email_verification_url(current_url):
+        return True
+    try:
+        host = urlparse(str(current_url or "")).hostname
+    except Exception:
+        host = ""
+    if host not in ("auth.openai.com", "platform.openai.com"):
+        return False
+    try:
+        text = str(page.evaluate(
+            "() => document.body ? (document.body.innerText || document.body.textContent || '') : ''"
+        ) or "")
+    except Exception:
+        text = ""
+    markers = (
+        "check your inbox", "verification code", "código de verificación",
+        "verificar tu correo", "检查你的收件箱", "验证码", "認証コード",
+        "確認コード", "code de vérification", "bestätigungscode", "código",
+    )
+    if not any(marker in text.casefold() for marker in markers):
+        return False
+    return _first_visible_playwright(page, _OTP_INPUT_SELECTORS) is not None
+
+
+def _fill_and_submit_oauth_otp_playwright(page, code: str) -> bool:
+    input_locator = _first_visible_playwright(page, _OTP_INPUT_SELECTORS)
+    if input_locator is None:
+        return False
+    try:
+        input_locator.fill(str(code))
+    except Exception:
+        return False
+    button = _first_visible_playwright(page, _OTP_SUBMIT_SELECTORS_PLAYWRIGHT)
+    if button is None:
+        return False
+    try:
+        button.click(timeout=3000)
+    except Exception:
+        return False
+    return True
+
+
+def _click_resend_oauth_otp_playwright(page) -> bool:
+    button = _first_visible_playwright(page, _OTP_RESEND_SELECTORS_PLAYWRIGHT)
+    if button is None:
+        return False
+    try:
+        button.click(timeout=3000)
+        return True
+    except Exception:
+        return False
+
+
+def _wait_after_oauth_otp_playwright(page, context, captured, deadline: float, max_wait: float = 12.0) -> bool:
+    end = min(deadline, time.time() + max_wait)
+    while time.time() < end:
+        if _callback_from_playwright(page, context, captured):
+            return True
+        try:
+            current = str(page.url or "")
+        except Exception:
+            current = ""
+        if current and not _is_email_verification_page_playwright(page, current):
+            return True
+        time.sleep(0.35)
+    return False
+
+
 def authorize_platform_in_playwright(
     page,
     context,
@@ -602,6 +1046,7 @@ def authorize_platform_in_playwright(
     proxy: str | None = None,
     timeout: int = 90,
     label: str = "BrowserUse",
+    excluded_otp_codes=None,
 ) -> dict:
     """在 Browser Use/Skyvern 当前 Playwright 页面里继续授权并捕获回调。"""
     from core.task_control import check_stop_requested
@@ -609,6 +1054,12 @@ def authorize_platform_in_playwright(
     grant = create_platform_oauth_request(email)
     prefix = f"[{label}][PlatformOAuth]"
     logger.info("%s 使用当前注册会话继续授权：%s", prefix, email)
+    oauth_started_at = time.time()
+    otp_after_ts = oauth_started_at
+    used_otp_codes = {
+        str(code).strip() for code in (excluded_otp_codes or ()) if str(code).strip()
+    }
+    otp_attempts = 0
     captured: list[str] = []
 
     def remember(request) -> None:
@@ -642,6 +1093,7 @@ def authorize_platform_in_playwright(
             callback = _callback_from_playwright(page, context, captured)
             if callback:
                 code = extract_platform_callback_code(callback, grant["state"])
+                logger.info("%s callback captured, state_match=True, exchanging code", prefix)
                 return exchange_platform_code(
                     code, grant["code_verifier"], proxy=proxy, email=email
                 )
@@ -656,6 +1108,32 @@ def authorize_platform_in_playwright(
                 logger.debug("%s 当前 URL: %s", prefix, _url_for_log(current))
             if _is_login_page(current):
                 raise PlatformOAuthError("当前注册会话未被 platform OAuth 接受，跳转到了登录页")
+            if _is_email_verification_page_playwright(page, current):
+                if otp_attempts >= 3:
+                    raise PlatformOAuthError("platform OAuth 邮箱验证码连续失败")
+                if otp_attempts:
+                    _click_resend_oauth_otp_playwright(page)
+                    otp_after_ts = time.time()
+                    logger.info("%s 已点击重新发送邮箱验证码", prefix)
+                logger.info(
+                    "%s 检测到邮箱验证码页，等待 platform OAuth 新验证码：%s（第 %s/3 次）",
+                    prefix, email, otp_attempts + 1,
+                )
+                code = _wait_for_oauth_otp(
+                    email,
+                    after_ts=otp_after_ts,
+                    used_codes=used_otp_codes,
+                    deadline=deadline,
+                )
+                used_otp_codes.add(code)
+                if not _fill_and_submit_oauth_otp_playwright(page, code):
+                    raise PlatformOAuthError(
+                        "platform OAuth 验证码页存在，但找不到验证码输入框或继续按钮"
+                    )
+                otp_attempts += 1
+                logger.info("%s 已提交 platform OAuth 邮箱验证码，等待继续", prefix)
+                _wait_after_oauth_otp_playwright(page, context, captured, deadline)
+                continue
             if _is_oauth_consent_page(current):
                 _click_oauth_continue_playwright(page)
             time.sleep(0.35)

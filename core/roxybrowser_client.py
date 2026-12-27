@@ -575,6 +575,13 @@ class RoxyBrowserClient:
         if self._proxy_pool_target:
             result = dict(result)
             result["proxy_pool_target"] = self._proxy_pool_target
+        relay = getattr(self, "_proxy_pool_relay", None)
+        if relay is not None:
+            try:
+                result = dict(result)
+                result["proxy_transport"] = relay.proxy_url
+            except Exception:
+                logger.debug("[Roxy] 导出代理中继地址失败", exc_info=True)
         return RoxyOpenResult(
             pid,
             result,

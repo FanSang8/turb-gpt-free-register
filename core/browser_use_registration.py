@@ -2835,6 +2835,7 @@ def run_browser_use_registration(
                         email,
                         timeout=int(getattr(_push_cfg, "PLATFORM_OAUTH_TIMEOUT", 90) or 90),
                         label=cloud_label,
+                        excluded_otp_codes={current_otp} if current_otp else None,
                     )
                 )
                 if platform_tokens:

@@ -170,7 +170,8 @@ def run_browser_registration(
 
         session_info = _fetch_chatgpt_session(driver, timeout=120)
         access_token = session_info["accessToken"]
-        effective_proxy = ((opened.raw or {}).get("proxy_pool_target") if opened else None) or proxy or None
+        raw_info = opened.raw if opened and isinstance(opened.raw, dict) else {}
+        recorded_proxy = str(raw_info.get("proxy_pool_target") or proxy or "").strip() or None
         refresh_token = None
         id_token = None
         platform_oauth = {
@@ -181,15 +182,21 @@ def run_browser_registration(
         from config.batch_policy import oauth_enabled
         from config import push_to_api as _push_cfg
         if oauth_enabled():
-            from core.platform_oauth import attempt_platform_oauth, authorize_platform_in_selenium
+            from core.platform_oauth import (
+                attempt_platform_oauth,
+                authorize_platform_in_selenium,
+                resolve_browser_oauth_proxy,
+            )
+            oauth_proxy, recorded_proxy = resolve_browser_oauth_proxy(raw_info, proxy)
             logger.info("%s[PlatformOAuth] 使用当前注册会话继续授权：%s", prefix, email)
             platform_tokens, platform_oauth = attempt_platform_oauth(
                 lambda: authorize_platform_in_selenium(
                     driver,
                     email,
-                    proxy=effective_proxy,
+                    proxy=oauth_proxy,
                     timeout=int(getattr(_push_cfg, "PLATFORM_OAUTH_TIMEOUT", 90) or 90),
                     label=label,
+                    excluded_otp_codes={current_otp} if current_otp else None,
                 )
             )
             if platform_tokens:
@@ -248,7 +255,7 @@ def run_browser_registration(
             access_token=access_token,
             totp_secret=totp_secret,
             email_source=resolve_email_source(email),
-            proxy_used=effective_proxy,
+            proxy_used=recorded_proxy,
             batch_dir=batch_dir,
             extra={
                 "user": session_info.get("user"),
