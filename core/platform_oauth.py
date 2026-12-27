@@ -760,7 +760,6 @@ def _wait_for_oauth_otp(email: str, *, after_ts: float, used_codes: set[str], de
     from core.email_provider import wait_for_otp
     from core.task_control import check_stop_requested
 
-    last_code = ""
     while True:
         check_stop_requested()
         remaining = deadline - time.time()
@@ -778,11 +777,8 @@ def _wait_for_oauth_otp(email: str, *, after_ts: float, used_codes: set[str], de
             raise
         if code and code not in used_codes:
             return code
-        last_code = code or last_code
         if deadline - time.time() <= 0:
-            raise OAuthDeadlineExceeded(
-                f"等待 platform OAuth 新验证码超时: {last_code or '-'}"
-            )
+            raise OAuthDeadlineExceeded("等待 platform OAuth 新验证码超时")
         time.sleep(0.5)
 
 

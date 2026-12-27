@@ -1,4 +1,4 @@
-"""Keep delivery credentials within one registration call, never in job history."""
+"""Persist account recovery credentials while keeping delivery tokens out of job history."""
 from __future__ import annotations
 
 import logging
@@ -53,10 +53,10 @@ def capture_account(
     id_token=None,
     totp_secret=None,
     platform_oauth=None,
-) -> bool:
+) -> None:
     output = _CURRENT.get()
     if output is None:
-        return False
+        return
     updates = {
         "email": email,
         "access_token": access_token,
@@ -73,7 +73,6 @@ def capture_account(
     if isinstance(platform_oauth, dict):
         updates["platform_oauth"] = dict(platform_oauth)
     output.account.update(updates)
-    return output.ephemeral
 
 
 def deliver_registration(result: dict, output: RegistrationOutput) -> dict:

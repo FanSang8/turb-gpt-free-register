@@ -15,6 +15,24 @@ def _jwt(payload):
     return f"e30.{body}.signature"
 
 
+def test_oauth_otp_timeout_error_does_not_include_used_code(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(platform_oauth.time, "time", lambda: clock[0])
+
+    def wait_for_otp(*args, **kwargs):
+        clock[0] = 2.0
+        return "123456"
+
+    monkeypatch.setattr("core.email_provider.wait_for_otp", wait_for_otp)
+    with pytest.raises(platform_oauth.OAuthDeadlineExceeded) as caught:
+        platform_oauth._wait_for_oauth_otp(
+            "user@example.test", after_ts=0.0,
+            used_codes={"123456"}, deadline=1.0,
+        )
+
+    assert "123456" not in str(caught.value)
+
+
 def _claims(email):
     return {
         "exp": 4102444800,

@@ -2090,7 +2090,7 @@ def claim_account_email_change(acc_id: int, source: str, trigger: str = "manual"
     with _LOCK:
         rows = _load_accounts()
         row = next((r for r in rows if int(r.get("id") or 0) == int(acc_id)), None)
-        if row is None or row.get("email_change_status") in {"queued", "running"}:
+        if row is None or row.get("email_change_status") in {"queued", "running"} or row.get("reauth_status") in {"queued", "running"}:
             return False
         now = _now()
         row.update({
@@ -2181,6 +2181,146 @@ def recover_interrupted_email_changes() -> int:
         return count
 
 
+def claim_account_reauth(acc_id: int, trigger: str = "manual", *, run_id: str | None = None) -> bool:
+    """原子占用账号重新授权任务；避免与查活/换绑/2FA 同时争用邮箱验证码。"""
+    with _LOCK, _account_for_update(acc_id) as row:
+        if row is None or not str(row.get("email") or "").strip():
+            return False
+        for key in ("reauth_status", "email_change_status", "live_check_status", "totp_setup_status"):
+            if row.get(key) in {"queued", "running"}:
+                return False
+        now = _now()
+        row.update({
+            "reauth_status": "queued",
+            "reauth_ok": False,
+            "reauth_run_id": run_id,
+            "reauth_email": str(row.get("email") or "").strip(),
+            "reauth_trigger": str(trigger or "manual"),
+            "reauth_queued_at": now,
+            "reauth_started_at": None,
+            "reauth_completed_at": None,
+            "reauth_error": None,
+            "reauth_message": None,
+            "reauth_push_status": None,
+            "reauth_push_message": None,
+            "updated_at": now,
+        })
+        return True
+
+
+def mark_account_reauth_running(acc_id: int, *, run_id: str | None = None) -> bool:
+    with _LOCK, _account_for_update(acc_id) as row:
+        if row is None or row.get("reauth_status") not in {"queued", "running"}:
+            return False
+        if run_id is not None and row.get("reauth_run_id") != run_id:
+            return False
+        if str(row.get("email") or "").strip().casefold() != str(row.get("reauth_email") or "").strip().casefold():
+            return False
+        now = _now()
+        row.update({
+            "reauth_status": "running",
+            "reauth_started_at": now,
+            "reauth_error": None,
+            "updated_at": now,
+        })
+        return True
+
+
+def finish_account_reauth(
+    acc_id: int,
+    *,
+    run_id: str | None = None,
+    ok: bool = False,
+    error: str | None = None,
+    message: str | None = None,
+    credentials: dict | None = None,
+    session_info: dict | None = None,
+    push: dict | None = None,
+) -> bool:
+    """写回重新登录结果；OAuth 已成功但推送失败时仍保留新鲜凭证供重试。"""
+    with _LOCK, _account_for_update(acc_id) as row:
+        if row is None:
+            return False
+        if run_id is not None and row.get("reauth_run_id") != run_id:
+            return False
+        if str(row.get("email") or "").strip().casefold() != str(row.get("reauth_email") or "").strip().casefold():
+            return False
+        if row.get("reauth_status") not in {"queued", "running"}:
+            return False
+
+        now = _now()
+        if isinstance(credentials, dict):
+            token = str(credentials.get("access_token") or "").strip()
+            if token:
+                row["access_token"] = token
+                try:
+                    from core.chatgpt_plan import token_claims
+                    claims = token_claims(token)
+                except (TypeError, ValueError, AttributeError, OverflowError, OSError):
+                    claims = {}
+                row["token_expired"] = claims.get("token_expired")
+                row["token_expires_at"] = claims.get("token_expires_at")
+            raw = row.get("extra_json")
+            try:
+                extra = json.loads(raw) if isinstance(raw, str) and raw else raw
+            except (TypeError, ValueError):
+                extra = {}
+            extra = dict(extra) if isinstance(extra, dict) else {}
+            for key in ("refresh_token", "id_token", "platform_oauth"):
+                if key in credentials:
+                    extra[key] = credentials[key]
+            row["extra_json"] = json.dumps(extra, ensure_ascii=False)
+
+        if isinstance(session_info, dict):
+            user = session_info.get("user") if isinstance(session_info.get("user"), dict) else {}
+            account = session_info.get("account") if isinstance(session_info.get("account"), dict) else {}
+            if user.get("id"):
+                row["user_id"] = user.get("id")
+            if user.get("name") is not None:
+                row["user_name"] = user.get("name")
+            if account.get("planType"):
+                row["plan_type"] = account.get("planType")
+            if session_info.get("expires"):
+                row["expires_at"] = session_info.get("expires")
+
+        push = push if isinstance(push, dict) else {}
+        row.update({
+            "reauth_status": "success" if ok else "failed",
+            "reauth_ok": bool(ok),
+            "reauth_completed_at": now,
+            "reauth_error": None if ok else str(error or "重新授权失败")[:1000],
+            "reauth_message": str(message or ("重新授权成功" if ok else "重新授权失败"))[:1000],
+            "reauth_push_status": str(push.get("status") or "skipped"),
+            "reauth_push_message": str(push.get("message") or "")[:1000],
+            "updated_at": now,
+        })
+        return True
+
+
+def recover_interrupted_reauths() -> int:
+    """WebUI 重启后释放遗留的重新授权状态，避免账号页按钮永久禁用。"""
+    with _LOCK:
+        rows = _load_accounts()
+        recovered = 0
+        now = _now()
+        for row in rows:
+            if row.get("reauth_status") not in {"queued", "running"}:
+                continue
+            row.update({
+                "reauth_status": "failed",
+                "reauth_ok": False,
+                "reauth_error": "WebUI 重启导致重新授权中断，请重新操作",
+                "reauth_message": "重新授权中断",
+                "reauth_push_status": "skipped",
+                "reauth_completed_at": now,
+                "updated_at": now,
+            })
+            recovered += 1
+        if recovered:
+            _save_accounts(rows)
+        return recovered
+
+
 def update_account_liveness(acc_id: int, result: dict | None = None, *, expected_account: dict | None = None, expected_run_id: str | None = None) -> bool:
     """写回账号查活结果；成功时同步刷新最新 access_token 和账号基础信息。"""
     result = result or {}
@@ -2243,7 +2383,7 @@ def claim_account_totp_setup(acc_id: int, trigger: str = "manual") -> bool:
     with _LOCK:
         rows = _load_accounts()
         row = next((r for r in rows if int(r.get("id") or 0) == int(acc_id)), None)
-        if row is None:
+        if row is None or row.get("reauth_status") in {"queued", "running"}:
             return False
         current_status = row.get("totp_setup_status")
         if current_status in {"queued", "running"}:
@@ -2336,6 +2476,8 @@ def claim_account_live_check(acc_id: int, trigger: str = "manual", *, run_id: st
     with _LOCK, _account_for_update(acc_id) as row:
         if row is None or (expected_email is not None
                            and str(row.get("email") or "").strip().lower() != expected_email.strip().lower()):
+            return False
+        if row.get("reauth_status") in {"queued", "running"}:
             return False
         if row.get("live_check_status") in {"queued", "running"}:
             try:

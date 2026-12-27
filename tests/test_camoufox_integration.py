@@ -377,6 +377,26 @@ def test_shared_flow_failure_releases_mail_and_closes(flow, monkeypatch):
     flow.driver.quit.assert_called_once()
 
 
+def test_shared_flow_after_password_checkpoint_finalizes_remail_without_releasing_account(flow, monkeypatch):
+    monkeypatch.setattr(flow.shared, "ephemeral_registration", lambda: True)
+    flow.shared._fill_password_page_if_present.return_value = "saved-password"
+    monkeypatch.setattr(flow.shared, "_fetch_chatgpt_session", Mock(side_effect=RuntimeError("session failed")))
+    checkpoint = Mock(return_value=1)
+    finalize = Mock(return_value=True)
+    monkeypatch.setattr("core.protocol_registration.checkpoint_registration_password_data", checkpoint)
+    monkeypatch.setattr("core.email_provider.finalize_consumed_registration_email", finalize)
+
+    result = flow.shared.run_browser_registration(
+        "saved@example.test", "Test", "1990-01-01", otp_code="000000",
+        driver_builder=flow.builder, label="Camoufox", supports_codex=False,
+    )
+
+    assert result["success"] is False
+    checkpoint.assert_called_once()
+    finalize.assert_called_once()
+    flow.release.assert_not_called()
+
+
 def test_camoufox_rotates_proxy_before_email_submit(monkeypatch):
     from core import camoufox_registration as registration
 

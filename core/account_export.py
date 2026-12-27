@@ -906,16 +906,18 @@ def save_account_data(
     将账号信息保存到 SQLite；output_path 仅为兼容旧调用方保留。
     返回新插入/更新的 row id。
     """
-    from core.registration_output import capture_account
+    from core.registration_output import capture_account, ephemeral_registration
     extra_data = extra if isinstance(extra, dict) else {}
-    if capture_account(email=email, access_token=access_token,
-                       email_source=email_source, proxy_used=proxy_used,
-                       refresh_token=extra_data.get("refresh_token"),
-                       id_token=extra_data.get("id_token"),
-                       totp_secret=totp_secret,
-                       platform_oauth=extra_data.get("platform_oauth")):
-        logger.info("[Save] 账号仅用于本次推送，不写入账号库: %s", email)
-        return None
+    capture_account(email=email, access_token=access_token,
+                    email_source=email_source, proxy_used=proxy_used,
+                    refresh_token=extra_data.get("refresh_token"),
+                    id_token=extra_data.get("id_token"),
+                    totp_secret=totp_secret,
+                    platform_oauth=extra_data.get("platform_oauth"))
+    if ephemeral_registration():
+        # push-only 仍然落账号凭证，但继续跳过注册后自动 2FA 与套餐查询。
+        auto_twofa = False
+        auto_plan_check = False
     from core.db import insert_account
     extra = dict(extra or {})
     # 所有注册驱动共享邮箱恢复材料；按供应商决定是否需要专属凭证。

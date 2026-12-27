@@ -24,53 +24,52 @@ def _mail_context(source: str, email: str) -> dict:
 
 def checkpoint_registration_password(session, email: str, password: str) -> int | None:
     """user/register 确认后立即保存密码；取件失败也能恢复，不冒充已拿 token。"""
-    from core.registration_output import ephemeral_registration
-    if ephemeral_registration():
-        session._registration_password = password
-        return None
+    session._registration_password = password
+    return checkpoint_registration_password_data(
+        email,
+        password,
+        proxy_used=getattr(session, "proxy", None) or None,
+        device_id=getattr(session, "device_id", None),
+        browser_profile=getattr(session, "browser_profile", None),
+        sentinel_sid=getattr(session, "sentinel_sid", None),
+    )
+
+
+def checkpoint_registration_password_data(
+    email: str,
+    password: str,
+    *,
+    email_source: str | None = None,
+    proxy_used: str | None = None,
+    device_id: str | None = None,
+    browser_profile: dict | None = None,
+    sentinel_sid: str | None = None,
+) -> int:
+    """浏览器与协议驱动共用的密码检查点；push-only 也持久化恢复材料。"""
     from core import db
     from core.email_provider import resolve_email_source
-    source = resolve_email_source(email)
+    email = str(email or "").strip()
+    if not email:
+        raise ValueError("注册检查点需要邮箱")
+    if not isinstance(password, str) or not password:
+        raise ValueError("注册检查点需要密码")
+    source = email_source or resolve_email_source(email)
     extra = {"registration_password": password, "registration_stage": "password_registered",
-             "device_id": session.device_id, "browser_profile": getattr(session, "browser_profile", None),
-             "sentinel_sid": getattr(session, "sentinel_sid", None)}
+             "device_id": device_id, "browser_profile": browser_profile,
+             "sentinel_sid": sentinel_sid}
     metadata = _mail_context(source, email)
     if metadata:
         extra["email_service"] = metadata
     return db.checkpoint_registration_account(email=email, access_token="", email_source=source,
-                                             proxy_used=session.proxy or None, extra=extra)
+                                             proxy_used=proxy_used or None, extra=extra)
 
 
 def install_registration_checkpoint(session, email: str, session_info: dict,
                                     access_token: str, password: str | None):
     """在有 token 后持久化密码/secret，供独立 Codex 会话读取并避免中断丢失。"""
-    from core.registration_output import ephemeral_registration
-    if ephemeral_registration():
-        from core.email_provider import resolve_email_source
-        from core.registration_output import capture_account
-        source = resolve_email_source(email)
-        capture_account(email=email, access_token=access_token,
-                        email_source=source, proxy_used=session.proxy or None,
-                        totp_secret=getattr(session, "_registration_totp_secret", None))
-        if password:
-            session._registration_password = password
-        def memory_checkpoint(*, totp_secret=None, pending=None):
-            if totp_secret:
-                session._registration_totp_secret = totp_secret
-            session._pending_totp_enrollment = pending
-            refreshed = getattr(session, "_latest_authenticated_session", None)
-            info = refreshed if isinstance(refreshed, dict) and refreshed.get("accessToken") else session_info
-            capture_account(
-                email=email,
-                access_token=info.get("accessToken") or access_token,
-                email_source=source,
-                proxy_used=session.proxy or None,
-                totp_secret=totp_secret or getattr(session, "_registration_totp_secret", None),
-            )
-        session._registration_credential_checkpoint = memory_checkpoint
-        return memory_checkpoint
     from core import db
     from core.email_provider import resolve_email_source
+    from core.registration_output import capture_account
     source = resolve_email_source(email)
     account = db.get_account_by_email(email) or {}
     raw = account.get("extra_json")
@@ -99,6 +98,16 @@ def install_registration_checkpoint(session, email: str, session_info: dict,
         actual_email = user.get("email") if isinstance(user, dict) else None
         if actual_email and str(actual_email).strip().casefold() != email.strip().casefold():
             raise RuntimeError("凭证检查点 session 邮箱与注册目标不匹配")
+        if totp_secret:
+            session._registration_totp_secret = totp_secret
+        session._pending_totp_enrollment = pending
+        capture_account(
+            email=email,
+            access_token=token,
+            email_source=source,
+            proxy_used=session.proxy or None,
+            totp_secret=totp_secret or getattr(session, "_registration_totp_secret", None),
+        )
         extra = {"user": user, "account": info.get("account"), "expires": info.get("expires"),
                  "device_id": session.device_id, "browser_profile": getattr(session, "browser_profile", None),
                  "sentinel_sid": getattr(session, "sentinel_sid", None),

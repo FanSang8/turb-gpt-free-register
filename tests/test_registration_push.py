@@ -1,4 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
+from types import SimpleNamespace
 from unittest.mock import Mock
 import runpy
 import threading
@@ -8,7 +10,7 @@ import requests
 
 import main
 from config import push_to_api as cfg
-from core import account_export, protocol_registration, push_to_api, registration_output
+from core import account_export, db, protocol_registration, push_to_api, registration_output
 
 
 @pytest.fixture(autouse=True)
@@ -19,6 +21,17 @@ def delivery_config(monkeypatch):
     monkeypatch.setattr(cfg, "PUSH_API_URL", "https://receiver.example")
     monkeypatch.setattr(cfg, "PUSH_API_TOKEN", "test-admin-key")
     monkeypatch.setattr(cfg, "PUSH_API_INCLUDE_PROXY", True)
+
+
+@pytest.fixture(autouse=True)
+def isolated_delivery_db(tmp_path, monkeypatch):
+    path = tmp_path / "delivery.sqlite3"
+    monkeypatch.setattr(db, "_SQLITE_PATH", path)
+    monkeypatch.setattr(db, "_DEFAULT_SQLITE_PATH", path)
+    monkeypatch.setattr(db, "_SQLITE_READY", False)
+    monkeypatch.setattr(db, "_SQLITE_READY_PATH", None)
+    monkeypatch.setattr(db, "_DATA_DIR", tmp_path)
+    monkeypatch.setattr(db, "_LOG_DIR", tmp_path / "logs")
 
 
 def response(body=None, status=200):
@@ -187,20 +200,26 @@ def test_missing_push_config_cannot_start_browser_or_purchase(monkeypatch, url):
 
 
 @pytest.mark.parametrize("delivered", [True, False])
-def test_register_then_push_without_local_account_history(monkeypatch, delivered):
+def test_register_then_push_persists_local_recovery_credentials(monkeypatch, delivered):
     events = []
-    insert = Mock(side_effect=AssertionError("must not save credentials"))
-    monkeypatch.setattr("core.db.insert_account", insert)
-    monkeypatch.setattr("core.db.checkpoint_registration_account", insert)
     monkeypatch.setattr("core.email_provider.release_email", lambda *a, **kw: events.append(kw["status"]))
+    session = SimpleNamespace(
+        proxy="http://proxy.example", device_id="device-test",
+        browser_profile={}, sentinel_sid="sentinel-test",
+    )
     def register(**kwargs):
         events.append("register")
-        assert protocol_registration.checkpoint_registration_password(Mock(), "fresh@outlook.com", "password") is None
+        assert protocol_registration.checkpoint_registration_password(
+            session, "fresh@outlook.com", "password"
+        ) is not None
         callback = protocol_registration.install_registration_checkpoint(
-            Mock(), "fresh@outlook.com", {"accessToken": "token"}, "token", "password")
+            session, "fresh@outlook.com", {"accessToken": "token"}, "token", "password")
         callback(totp_secret="test-secret")
-        assert account_export.save_account_data("fresh@outlook.com", "token", "test-secret",
-                                               email_source="remail", proxy_used="http://proxy.example") is None
+        assert account_export.save_account_data(
+            "fresh@outlook.com", "token", "test-secret",
+            email_source="remail", proxy_used="http://proxy.example",
+            auto_twofa=False, auto_plan_check=False,
+        ) is not None
         events.append("browser_closed")
         return {"success": True, "email": "fresh@outlook.com", "access_token": "token",
                 "totp_secret": "test-secret", "account_id": None}
@@ -221,7 +240,12 @@ def test_register_then_push_without_local_account_history(monkeypatch, delivered
     assert result["account_id"] is None
     assert "access_token" not in result and "totp_secret" not in result
     assert registration_output._CURRENT.get() is None
-    insert.assert_not_called()
+    saved = db.get_account_by_email("fresh@outlook.com")
+    assert saved["access_token"] == "token"
+    assert saved["totp_secret"] == "test-secret"
+    assert saved["email_source"] == "remail"
+    extra = json.loads(saved["extra_json"])
+    assert extra["registration_password"] == "password"
 
 
 def test_concurrent_delivery_does_not_mix_accounts(monkeypatch):
@@ -281,7 +305,7 @@ def test_enabled_platform_oauth_pushes_oauth_tokens(monkeypatch):
                 "id_token": "oauth-id",
                 "platform_oauth": oauth_meta,
             },
-        ) is None
+        ) is not None
         return {"success": True, "email": "oauth@outlook.com", "account_id": None}
 
     push = Mock(return_value={"ok": True, "status": "success", "message": "added=1"})
@@ -343,6 +367,46 @@ def test_enabled_platform_oauth_failure_falls_back_to_websession_at(monkeypatch)
     assert result["push"]["ok"] is True
     assert released == ["used"]
     assert "access_token" not in result
+
+
+@pytest.mark.parametrize("push_only,expected", [(True, 0), (False, 1)])
+def test_push_only_skips_automatic_follow_up_tasks(monkeypatch, push_only, expected):
+    monkeypatch.setattr(cfg, "REGISTER_PUSH_ONLY", push_only)
+    monkeypatch.setattr("config.twofa.ENABLE_2FA", True)
+    monkeypatch.setattr("config.register.AUTO_PLAN_CHECK_AFTER_REGISTER", True)
+    totp = Mock(return_value={"accepted": True})
+    plan = Mock(return_value={"accepted": True})
+    monkeypatch.setattr("core.twofa_service.enqueue_account_totp_setup", totp)
+    monkeypatch.setattr("core.plan_check_service.enqueue_account_plan_check", plan)
+
+    with registration_output.registration_output():
+        account_export.save_account_data(
+            "followup@outlook.com", "token", email_source="remail",
+        )
+
+    assert totp.call_count == expected
+    assert plan.call_count == expected
+    assert db.get_account_by_email("followup@outlook.com") is not None
+
+
+def test_saved_password_failure_finalizes_remail_reservation_without_releasing_context(monkeypatch):
+    from core import email_provider, remail_client
+    from core.remail_manager import remail_manager
+
+    context = SimpleNamespace(
+        email="saved@example.com", reservation_id="order-1:main",
+    )
+    checkout = Mock()
+    monkeypatch.setattr(remail_client, "get_account_context", lambda email: context)
+    monkeypatch.setattr(remail_manager, "finish_reservation", checkout)
+    monkeypatch.setattr(email_provider, "resolve_email_source", lambda email: "remail")
+
+    assert email_provider.finalize_consumed_registration_email(
+        "saved@example.com", note="注册失败但凭证已保存",
+    ) is True
+    checkout.assert_called_once_with(
+        "order-1:main", success=False, note="注册失败但凭证已保存",
+    )
 
 
 def test_roxy_real_dispatch_skips_codex_and_pushes_after_cleanup(monkeypatch):
@@ -489,6 +553,7 @@ def test_push_proxy_setting_saved_by_webui_config_editor(tmp_path, monkeypatch):
 def test_job_history_persists_only_delivery_metadata(tmp_path, monkeypatch):
     from core import db
     monkeypatch.setattr(db, "_SQLITE_PATH", tmp_path / "test.sqlite3")
+    monkeypatch.setattr(db, "_DEFAULT_SQLITE_PATH", tmp_path / "test.sqlite3")
     monkeypatch.setattr(db, "_SQLITE_READY", False)
     monkeypatch.setattr(db, "_SQLITE_READY_PATH", None)
     monkeypatch.setattr(db, "_DATA_DIR", tmp_path)

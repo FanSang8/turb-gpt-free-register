@@ -75,6 +75,7 @@ def run_browser_registration(
     opened = None
     create_acknowledged = False
     openai_password: str | None = None
+    password_checkpoint_saved = False
     traffic_tracker: PlaywrightTrafficTracker | None = None
     data_saver: BrowserDataSaver | None = None
     network_traffic: dict | None = None
@@ -120,6 +121,16 @@ def run_browser_registration(
         # _fill_password_page_if_present 会在设置成功后返回本次 OpenAI 注册密码。
         openai_password = _fill_password_page_if_present(driver, email, timeout=25)
         _check_manual_stop()
+        if isinstance(openai_password, str) and openai_password:
+            from core.protocol_registration import checkpoint_registration_password_data
+            raw_info = opened.raw if opened and isinstance(opened.raw, dict) else {}
+            checkpoint_proxy = str(raw_info.get("proxy_pool_target") or proxy or "").strip() or None
+            checkpoint_registration_password_data(
+                email,
+                openai_password,
+                proxy_used=checkpoint_proxy,
+            )
+            password_checkpoint_saved = True
 
         current_otp = otp_code
         max_otp_attempts = 3
@@ -258,6 +269,7 @@ def run_browser_registration(
             proxy_used=recorded_proxy,
             batch_dir=batch_dir,
             extra={
+                "registration_stage": "complete",
                 "user": session_info.get("user"),
                 "account": session_info.get("account"),
                 "expires": session_info.get("expires"),
@@ -309,9 +321,13 @@ def run_browser_registration(
         logger.error("%s 失败：%s: %s", prefix, type(exc).__name__, exc)
         logger.debug("%s 失败详情", prefix, exc_info=True)
         try:
-            if email:
+            if email and not password_checkpoint_saved:
                 from core.email_provider import release_email
                 release_email(email, status="failed" if create_acknowledged else "available", note=f"{label}注册失败: {str(exc)[:180]}")
+            elif email:
+                from core.email_provider import finalize_consumed_registration_email
+                finalize_consumed_registration_email(email, note=f"{label}注册失败: {str(exc)[:180]}")
+                logger.info("%s 已保存注册密码，保留账号和邮箱状态供继续注册/重新授权：%s", prefix, email)
         except Exception:
             pass
         return {

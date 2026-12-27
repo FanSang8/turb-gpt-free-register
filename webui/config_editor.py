@@ -36,7 +36,7 @@ EXPLICIT_EMPTY_STRING_KEYS = {
 EDITABLE_FIELDS = [
     {
         "key": "REGISTER_PUSH_ONLY", "file": "push_to_api.py", "type": "bool", "group": "账号推送",
-        "label": "注册后仅推送", "help": "默认开启；新账号不保存到本地账号库，跳过 Codex、套餐查询及注册后停留。推送失败仍丢弃凭证，只保留任务结果。",
+        "label": "注册后仅推送", "help": "默认开启；注册后推送但账号仍保存到账号页，保留注册密码、邮箱来源和重新登录/接码恢复材料。跳过 Codex 自动授权、套餐查询及注册后停留；推送失败也保留账号供重新授权。",
     },
     {
         "key": "PLATFORM_OAUTH_ENABLED", "file": "push_to_api.py", "type": "bool", "group": "账号推送",

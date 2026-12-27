@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 from flask import Flask, Response, jsonify, make_response, render_template, request
 import pyotp
 
-from core import account_inspection_service, codex_retry_service, db, plan_check_service, extract_link_service, codex_agent_service, live_check_service
+from core import account_inspection_service, account_reauth_service, codex_retry_service, db, plan_check_service, extract_link_service, codex_agent_service, live_check_service
 from webui.auth import init_auth, register_auth_routes
 from core import registration_service as svc
 from webui import config_editor
@@ -151,6 +151,14 @@ def _compact_account_for_list(row: dict) -> dict:
         "email_change_started_at", "email_change_completed_at",
     )
     for key in optional_keys:
+        value = row.get(key)
+        if value is not None and value != "":
+            out[key] = value
+    for key in (
+        "reauth_status", "reauth_ok", "reauth_error", "reauth_message",
+        "reauth_push_status", "reauth_push_message", "reauth_started_at",
+        "reauth_completed_at",
+    ):
         value = row.get(key)
         if value is not None and value != "":
             out[key] = value
@@ -380,6 +388,9 @@ def create_app(auth_code: str | None = None) -> Flask:
             recovered_email_changes = db.recover_interrupted_email_changes()
             if recovered_email_changes:
                 logger.warning("已恢复 %s 个因 WebUI 重启中断的邮箱换绑状态", recovered_email_changes)
+            recovered_reauths = db.recover_interrupted_reauths()
+            if recovered_reauths:
+                logger.warning("已恢复 %s 个因 WebUI 重启中断的重新授权状态", recovered_reauths)
 
     # ----------------------------------------------------------
     # 页面
@@ -675,6 +686,26 @@ def create_app(auth_code: str | None = None) -> Flask:
             "queue": twofa_service.queue_settings(),
             **queued_payload,
         }), 202
+
+    @app.post("/api/accounts/<int:acc_id>/reauth")
+    def api_account_reauth(acc_id: int):
+        """使用保存的账号凭证重新登录，完成 platform OAuth 并重新推送。"""
+        acc = db.get_account(acc_id)
+        if not acc:
+            return jsonify({"ok": False, "error": "账号不存在"}), 404
+        result = account_reauth_service.enqueue_account_reauth(
+            account_id=acc_id, trigger="manual",
+        )
+        public = {k: v for k, v in result.items() if k != "future"}
+        if result.get("accepted"):
+            return jsonify({
+                "ok": True,
+                "started": True,
+                **public,
+                "queue": account_reauth_service.queue_settings(),
+            }), 202
+        status = 409 if result.get("busy") or result.get("queue_full") else 400
+        return jsonify({"ok": False, **public}), status
 
     @app.post("/api/accounts/<int:acc_id>/change-email")
     def api_account_change_email(acc_id: int):

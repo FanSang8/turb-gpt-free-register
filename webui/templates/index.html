@@ -748,7 +748,7 @@
     .accounts-table-v2 .col-status { width: 100px; }
     .accounts-table-v2 .col-agent { width: 140px; }
     .accounts-table-v2 .col-time { width: 170px; }
-    .accounts-table-v2 .col-actions { width: 148px; }
+    .accounts-table-v2 .col-actions { width: 248px; }
     .accounts-table-v2 input[type="checkbox"] {
       width: 16px !important; height: 16px !important;
       min-width: 16px !important; min-height: 16px !important;
@@ -3796,6 +3796,27 @@ function _tokenCellV2(r) {
   }
   return `<span class="pill status-failed">无Token</span>${liveHtml}`;
 }
+function _reauthAction(r) {
+  if ((r.registration_stage || '') === 'password_registered' && !r.has_access_token) return '';
+  const s = r.reauth_status || '';
+  const running = ['queued', 'running'].includes(s);
+  const label = s === 'queued' ? '授权排队中…' : s === 'running' ? '重新授权中…' : s === 'success' ? '再次授权' : '重新授权';
+  const title = running
+    ? '正在重新登录并完成 platform OAuth；如平台要求邮箱验证码，会自动从原邮箱接码'
+    : '使用该账号保存的邮箱和密码重新登录，完成 platform OAuth 后重新推送；需要验证码时只从原邮箱接码';
+  return `<button type="button" class="${s === 'failed' ? 'primary' : ''}" data-account-reauth="${esc(r.id)}"${running ? ' disabled' : ''} title="${esc(title)}">${label}</button>`;
+}
+function _reauthStatusHtml(r) {
+  const s = r.reauth_status || '';
+  const msg = r.reauth_message || '';
+  const err = r.reauth_error || '';
+  const push = r.reauth_push_message || '';
+  if (s === 'queued') return '<div class="acc-v2-email-status">重新授权排队中</div>';
+  if (s === 'running') return '<div class="acc-v2-email-status">正在重新登录并授权</div>';
+  if (s === 'success') return `<div class="acc-v2-sub" title="${esc([msg, push].filter(Boolean).join('\n'))}">重新授权成功</div>`;
+  if (s === 'failed') return `<div class="acc-v2-email-status" title="${esc([err, msg, push].filter(Boolean).join('\n'))}">重新授权失败: ${esc(short(err || msg || '请重试', 28))}</div>`;
+  return '';
+}
 function _accountsV2MoreMenu(r) {
   const parts = [
     `<button type="button" data-account-copy-secret="copy_line" data-account-id="${esc(r.id)}">复制整行</button>`,
@@ -3849,6 +3870,7 @@ function renderAccounts() {
         ${r.original_email ? `<div class="acc-v2-email-history">原邮箱: ${esc(r.original_email)}</div>` : ''}
         <div class="acc-v2-email-user">${esc(r.user_name || '-')}</div>
         ${['queued','running'].includes(r.email_change_status) ? '<div class="acc-v2-email-status">换绑中</div>' : (r.email_change_status === 'failed' ? `<div class="acc-v2-email-status" title="${esc(r.email_change_error || '')}">换绑失败: ${esc(r.email_change_error || '-')}</div>` : '')}
+        ${_reauthStatusHtml(r)}
       </td>
       <td class="col-source">${esc(r.email_source || '-')}</td>
       <td class="col-token">${_tokenCellV2(r)}</td>
@@ -3860,6 +3882,7 @@ function renderAccounts() {
       <td class="col-time" title="${esc(r.created_at || '-')}">${esc(r.created_at || '-')}</td>
       <td class="col-actions">
         <div class="acc-v2-actions">
+          ${_reauthAction(r)}
           <button type="button" class="danger" data-account-delete="${esc(r.id)}" data-email="${esc(r.email)}">删除</button>
           <div class="acc-v2-more">
             <button type="button" class="acc-v2-more-btn" data-acc-more-toggle aria-haspopup="true" aria-expanded="false">更多</button>
@@ -4109,6 +4132,31 @@ async function onAccountsBodyClick(e) {
   const liveBtn = e.target.closest('[data-account-live-check]');
   if (liveBtn) {
     await checkSelectedLive([Number(liveBtn.dataset.accountLiveCheck)], liveBtn);
+    return;
+  }
+
+  const reauthBtn = e.target.closest('[data-account-reauth]');
+  if (reauthBtn) {
+    const id = Number(reauthBtn.dataset.accountReauth);
+    reauthBtn.disabled = true;
+    try {
+      const r = await api(`/api/accounts/${encodeURIComponent(id)}/reauth`, {method:'POST'});
+      showToast(r.message || '已开始重新授权；需要邮箱验证码时会从原邮箱自动接码');
+      await loadAccounts();
+      const poll = setInterval(async () => {
+        await loadAccounts();
+        const latest = ACCOUNTS.find(a => Number(a.id) === id);
+        if (!latest || !['queued', 'running'].includes(latest.reauth_status)) {
+          clearInterval(poll);
+          if (latest?.reauth_status === 'failed') showToast('重新授权失败：' + (latest.reauth_error || '请查看账号状态'));
+          if (latest?.reauth_status === 'success') showToast('重新授权并推送成功');
+        }
+      }, 3000);
+      setTimeout(() => clearInterval(poll), 15 * 60 * 1000);
+    } catch(err) {
+      showToast('开始重新授权失败: ' + err.message);
+      reauthBtn.disabled = false;
+    }
     return;
   }
 

@@ -629,6 +629,21 @@ def release_account(email: str, status: str = "available", note: str | None = No
         )
 
 
+def finalize_registration_mailbox(email: str, *, note: str | None = None) -> bool:
+    """注册失败但密码/账号已落库时结算原 Remail 预留，保留取件上下文供重试。"""
+    account = get_account_context(email)
+    if account is None or not account.reservation_id:
+        return False
+    from core.remail_manager import remail_manager
+
+    remail_manager.finish_reservation(
+        account.reservation_id,
+        success=False,
+        note=note or "注册未完成，邮箱已消耗，账号凭证已保留",
+    )
+    return True
+
+
 def _parse_timestamp(raw) -> float | None:
     if raw is None or raw == "":
         return None

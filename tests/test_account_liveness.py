@@ -209,6 +209,26 @@ class AccountLivenessTests(unittest.TestCase):
 
         self.assertEqual(ctx.exception.error_code, "account_deactivated")
 
+    def test_login_otp_wait_timeout_resends_mail_and_records_used_code(self):
+        session = _DummyBrowserSession(proxy="proxy")
+        with patch.object(
+            liveness,
+            "wait_for_otp",
+            side_effect=[RuntimeError("等待 Remail 验证码超时: user@example.com"), "654321"],
+        ) as wait, patch.object(liveness, "send_email_otp") as resend, patch.object(
+            liveness.time, "sleep",
+        ), patch.object(liveness, "validate_email_otp", return_value={"continue_url": "https://auth.example/continue"}):
+            result = liveness._validate_with_retry(
+                session, "user@example.com", 1.0, max_otp_attempts=2,
+                email_source="remail",
+            )
+
+        self.assertEqual(result["continue_url"], "https://auth.example/continue")
+        self.assertEqual(wait.call_count, 2)
+        self.assertEqual(wait.call_args.kwargs["email_source"], "remail")
+        resend.assert_called_once_with(session)
+        self.assertEqual(session._last_email_otp, "654321")
+
     def test_existing_access_token_uses_reauth_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             session = _DummyBrowserSession(proxy="")

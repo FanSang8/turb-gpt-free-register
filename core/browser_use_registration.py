@@ -2580,6 +2580,7 @@ def run_browser_use_registration(
     session_info_open = client.open_session()
     create_acknowledged = False
     openai_password: str | None = None
+    password_checkpoint_saved = False
     browser = None
     context = None
     page = None
@@ -2593,6 +2594,19 @@ def run_browser_use_registration(
         session_info_open.profile_id or "-",
         "yes" if proxy else "no",
     )
+
+    def _checkpoint_openai_password(password: str | None) -> None:
+        nonlocal password_checkpoint_saved
+        if not isinstance(password, str) or not password or password_checkpoint_saved:
+            return
+        from core.protocol_registration import checkpoint_registration_password_data
+
+        checkpoint_registration_password_data(
+            email,
+            password,
+            proxy_used=proxy or f"{provider_prefix}:{session_info_open.proxy_country_code or 'default'}",
+        )
+        password_checkpoint_saved = True
 
     try:
         with sync_playwright() as p:
@@ -2671,6 +2685,7 @@ def run_browser_use_registration(
                 if next_state == "email_verification":
                     logger.info("[BrowserUse] 邮箱提交已进入验证码页，尝试点击“使用密码继续”并设置密码")
                 openai_password = _fill_password_if_present(page, email, timeout=8 if _fast_mode() else 18, context=context)
+                _checkpoint_openai_password(openai_password)
                 _t_pwd.done("password_set=yes" if openai_password else "password_set=no")
             except Exception as exc:
                 _t_pwd.done(f"failed={type(exc).__name__}: {str(exc)[:160]}")
@@ -2708,6 +2723,7 @@ def run_browser_use_registration(
                         _check_manual_stop()
                         if pwd:
                             openai_password = pwd
+                            _checkpoint_openai_password(pwd)
                     except Exception as pwd_exc:
                         if _is_manual_stop_exception(pwd_exc):
                             raise
@@ -2899,6 +2915,7 @@ def run_browser_use_registration(
                 proxy_used=proxy or f"{provider_prefix}:{session_info_open.proxy_country_code or 'default'}",
                 batch_dir=batch_dir,
                 extra={
+                    "registration_stage": "complete",
                     "user": session_info.get("user"),
                     "account": session_info.get("account"),
                     "expires": session_info.get("expires"),
@@ -2941,13 +2958,17 @@ def run_browser_use_registration(
         logger.error("[BrowserUse] 注册失败：%s: %s", type(exc).__name__, exc)
         logger.debug("[BrowserUse] 失败详情", exc_info=True)
         try:
-            if email:
+            if email and not password_checkpoint_saved:
                 from core.email_provider import release_email
                 release_email(
                     email,
                     status="failed" if create_acknowledged else "available",
                     note=f"BrowserUse注册失败: {str(exc)[:180]}",
                 )
+            elif email:
+                from core.email_provider import finalize_consumed_registration_email
+                finalize_consumed_registration_email(email, note=f"{cloud_label}注册失败: {str(exc)[:180]}")
+                logger.info("[%s] 已保存注册密码，保留账号和邮箱状态供继续注册/重新授权：%s", cloud_label, email)
         except Exception:
             pass
         return {

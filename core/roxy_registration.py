@@ -2355,6 +2355,7 @@ def run_roxy_registration(
     driver = None
     create_acknowledged = False
     openai_password: str | None = None
+    password_checkpoint_saved = False
     traffic_tracker: SeleniumTrafficTracker | None = None
     data_saver: BrowserDataSaver | None = None
     asset_cache: RoxyLocalAssetCache | None = None
@@ -2439,6 +2440,16 @@ def run_roxy_registration(
         openai_password = _fill_password_page_if_present(driver, email, timeout=25)
         _traffic_checkpoint()
         _check_manual_stop()
+        if isinstance(openai_password, str) and openai_password:
+            from core.protocol_registration import checkpoint_registration_password_data
+            raw_info = opened.raw if opened and isinstance(opened.raw, dict) else {}
+            checkpoint_proxy = str(raw_info.get("proxy_pool_target") or proxy or "").strip() or None
+            checkpoint_registration_password_data(
+                email,
+                openai_password,
+                proxy_used=checkpoint_proxy,
+            )
+            password_checkpoint_saved = True
 
         # 防御性校验：任何密码页处理分支都不得把仍停留在密码路由的页面交给
         # OTP 输入逻辑，否则只会刷新密码页并报告“找不到 OTP 输入框”。
@@ -2639,6 +2650,7 @@ def run_roxy_registration(
             proxy_used=recorded_proxy,
             batch_dir=batch_dir,
             extra={
+                "registration_stage": "complete",
                 "user": session_info.get("user"),
                 "account": session_info.get("account"),
                 "expires": session_info.get("expires"),
@@ -2692,7 +2704,11 @@ def run_roxy_registration(
         logger.debug("[Roxy注册] 失败详情", exc_info=True)
         # 未确认创建前回收邮箱；确认后避免重复使用。
         try:
-            if email and not (ephemeral_registration() and locals().get("access_token")):
+            if email and password_checkpoint_saved:
+                from core.email_provider import finalize_consumed_registration_email
+                finalize_consumed_registration_email(email, note=f"Roxy注册失败: {str(exc)[:180]}")
+                logger.info("[Roxy注册] 已保存注册密码，保留账号和邮箱状态供继续注册/重新授权：%s", email)
+            elif email and not (ephemeral_registration() and locals().get("access_token")):
                 from core.email_provider import release_email
                 release_email(email, status="failed" if create_acknowledged else "available", note=f"Roxy注册失败: {str(exc)[:180]}")
         except Exception:

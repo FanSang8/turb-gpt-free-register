@@ -865,13 +865,9 @@ def _run_registration(
                     )
                     logger.warning(f"[邮箱:{src}] {email} 账号已废弃，标记为 failed，不再重新注册")
                 elif credentials_saved or password_saved or resume_registration:
-                    from core.registration_output import ephemeral_registration
-                    if ephemeral_registration():
-                        if not credentials_saved:
-                            release_email(email, status="failed", note="注册中断，临时凭证已释放")
-                        logger.info("[注册] 临时凭证交由推送收尾，不保存账号: %s", email)
-                    else:
-                        logger.info("[注册] 已保存可恢复凭证，保留账号和邮箱状态供继续注册/补跑：%s", email)
+                    from core.email_provider import finalize_consumed_registration_email
+                    finalize_consumed_registration_email(email, note=f"注册未完成: {str(e)[:180]}")
+                    logger.info("[注册] 已保存可恢复凭证，保留账号和邮箱状态供继续注册/重新授权：%s", email)
                 elif create_acknowledged:
                     src = release_email(
                         email, status="failed",

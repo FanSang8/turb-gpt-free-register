@@ -424,3 +424,15 @@ def release_email_if_unconsumed(email: str, note: str | None = None) -> bool:
     if changed:
         logger.info("[EmailProvider] 已回收未消耗邮箱: source=%s, email=%s", source, email)
     return changed
+
+
+def finalize_consumed_registration_email(email: str, note: str | None = None) -> bool:
+    """停止因注册失败仍处于 running 的 Remail 预留，不撤销已保存账号的取件上下文。"""
+    if not str(email or "").strip():
+        return False
+    source = resolve_email_source(email)
+    if source != "remail":
+        return False
+    from core.remail_client import finalize_registration_mailbox
+
+    return finalize_registration_mailbox(email, note=note)

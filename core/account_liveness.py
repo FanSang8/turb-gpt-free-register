@@ -63,6 +63,11 @@ def _is_retryable_network_error(exc: BaseException) -> bool:
     return any(h in text for h in _RETRYABLE_NETWORK_HINTS)
 
 
+def _is_otp_wait_timeout_error(exc: BaseException) -> bool:
+    """邮箱供应商的等待超时（包括中文 Remail 错误）允许重发后继续等。"""
+    return isinstance(exc, TimeoutError) or "验证码超时" in str(exc or "")
+
+
 def _new_fingerprint_pinned_session(
     email: str,
     proxy: str | None,
@@ -430,6 +435,7 @@ def _validate_reauth_with_retry(
             continue_url = _validate_reauth_otp(session, current_otp)
             if not continue_url:
                 raise RuntimeError("重认证 OTP 验证响应缺少 continue_url")
+            session._last_email_otp = str(current_otp)
             return str(continue_url)
         except AccountUnusableError:
             raise
@@ -648,6 +654,7 @@ def _validate_with_retry(
                     email_source=email_source,
                 )
             result = validate_email_otp(session, current_otp, sentinel_header=None, so_header=None)
+            session._last_email_otp = str(current_otp)
             return result
         except EmailOtpInvalidError as exc:
             last_exc = exc
@@ -661,7 +668,9 @@ def _validate_with_retry(
             time.sleep(1)
         except Exception as exc:
             # 提交 OTP 后的网络抖动（连接断开/超时/代理波动）：同一会话重发验证码再验证一次。
-            if attempt >= max_otp_attempts or not _is_retryable_network_error(exc):
+            if attempt >= max_otp_attempts or not (
+                _is_retryable_network_error(exc) or _is_otp_wait_timeout_error(exc)
+            ):
                 raise
             last_exc = exc
             logger.warning("[查活] OTP 验证网络抖动，重新发送后再取（%s/%s）：%s", attempt, max_otp_attempts, str(exc)[:180])
