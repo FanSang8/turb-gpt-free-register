@@ -531,12 +531,14 @@ def submit_registration_batch(
     with _executor_lock:
         executor = get_executor(max_workers=workers)
         effective_workers = get_executor_workers()
+        # Take one policy snapshot before creating any children, including queued jobs.
+        run_job = bind_batch_policy(_run_one_job)
         batch, jobs = db.create_registration_batch(
             count=count, email_source=email_source, workers=effective_workers,
         )
         for job in jobs:
             try:
-                executor.submit(_run_one_job, job["id"], job["log_file"])
+                executor.submit(run_job, job["id"], job["log_file"])
             except Exception as exc:
                 db.update_job(
                     int(job["id"]),

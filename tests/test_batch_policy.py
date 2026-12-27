@@ -51,7 +51,8 @@ def test_ui_save_wins_over_legacy(isolated_env, monkeypatch):
 
 
 @pytest.mark.parametrize("initial", [False, True])
-def test_queue_keeps_submission_setting_across_batches(monkeypatch, initial):
+@pytest.mark.parametrize("grouped", [False, True], ids=["plain", "webui-batch"])
+def test_queue_keeps_submission_setting_across_batches(monkeypatch, initial, grouped):
     queue = []
     def submit(fn, *args):
         queue.append((fn, args))
@@ -65,8 +66,15 @@ def test_queue_keeps_submission_setting_across_batches(monkeypatch, initial):
     monkeypatch.setattr(svc.db, "get_jobs_by_ids", lambda ids: [])
     monkeypatch.setattr(svc, "_run_one_job", lambda *args: policy.oauth_enabled())
     monkeypatch.setattr(cfg, KEY, initial)
-    svc.submit_registration(count=2, email_source="mock")
-    svc.submit_registration(count=1, email_source="mock")
+    submit_jobs = svc.submit_registration
+    if grouped:
+        def create_batch(count, **kw):
+            return {"id": 7}, svc.db.create_jobs(count=count)
+        monkeypatch.setattr(svc.db, "create_registration_batch", create_batch)
+        monkeypatch.setattr(svc.db, "get_registration_batch", lambda batch_id: {"id": batch_id})
+        submit_jobs = svc.submit_registration_batch
+    submit_jobs(count=2, email_source="mock")
+    submit_jobs(count=1, email_source="mock")
     with ThreadPoolExecutor(max_workers=1) as pool:
         values = [pool.submit(fn, *args).result() for fn, args in queue]
         assert pool.submit(policy.oauth_enabled).result() is not initial

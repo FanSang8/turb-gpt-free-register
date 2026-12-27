@@ -222,6 +222,10 @@ def _compact_job_for_list(row: dict) -> dict:
         value = row.get(key)
         if value is not None and value != "" and value is not False:
             out[key] = value
+    push = row.get("push")
+    if isinstance(push, dict) and push.get("status"):
+        # Keep False: a blocked delivery and an ordinary skip share the same status.
+        out["push"] = {key: push[key] for key in ("status", "ok", "message") if key in push}
     err = str(row.get("error_message") or "").strip()
     if err:
         # 列表只需要摘要；完整错误和堆栈看“任务日志”。
