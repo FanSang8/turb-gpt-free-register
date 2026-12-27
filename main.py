@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 from config import REGISTER_EMAIL, REGISTER_NAME  # 这两个一般不在 WebUI 改
 # 可热改的，按模块属性方式读
+from config.batch_policy import bind_batch_policy, oauth_enabled, policy_scope
 from config import twofa as _twofa_cfg
 from config import email as _email_cfg
 from config import roxybrowser as _roxy_cfg
@@ -201,6 +202,41 @@ def prepare_registration_inputs() -> tuple[str | None, str, str]:
 
 
 def run_registration(
+    email: str | None,
+    name: str,
+    birthday: str | None = None,
+    proxy: str = None,
+    otp_code: str = None,
+    batch_dir=None,
+    on_email_acquired: Callable[[str], None] | None = None,
+    resume_registration: bool = False,
+):
+    from core.registration_service import StopRequested
+    from core.registration_output import registration_output, deliver_registration
+    from core.push_to_api import validate_push_config
+    with policy_scope(), registration_output() as output:
+        if output.ephemeral:
+            try:
+                validate_push_config()
+            except ValueError as exc:
+                return {"success": False, "email": email, "error": str(exc)}
+        try:
+            result = _run_registration(
+                email=email, name=name, birthday=birthday, proxy=proxy, otp_code=otp_code,
+                batch_dir=batch_dir, on_email_acquired=on_email_acquired,
+                resume_registration=resume_registration,
+            )
+        except StopRequested:
+            raise
+        except Exception:
+            if not output.account:
+                raise
+            result = {"success": False, "email": output.account["email"],
+                      "error": "账号已生成，浏览器清理发生异常"}
+        return deliver_registration(result, output)
+
+
+def _run_registration(
     email: str | None,
     name: str,
     birthday: str | None = None,
@@ -647,8 +683,12 @@ def run_registration(
         codex_result = {"status": "skipped", "ok": False, "message": "未触发"}
         check_stop_requested()
         try:
-            from core.codex_oauth import run_codex_oauth
-            codex_result = run_codex_oauth(email)
+            from core.registration_output import ephemeral_registration
+            if ephemeral_registration():
+                codex_result = {"status": "skipped", "ok": True, "message": "注册推送模式"}
+            else:
+                from core.codex_oauth import run_codex_oauth
+                codex_result = run_codex_oauth(email)
         except StopRequested:
             raise
         except Exception as exc:
@@ -670,7 +710,7 @@ def run_registration(
                 f"[Codex] 失败：{email}，原因={codex_result.get('message')}"
             )
 
-        # ==================== 阶段8: 持久化账号 ====================
+        # ==================== 阶段8: Platform OAuth + 持久化账号 ====================
         check_stop_requested()
         # 目标在后置授权结束后再读 session；仅更新有效同邮箱凭证，读取失败不丢旧凭证。
         try:
@@ -689,6 +729,30 @@ def run_registration(
                 session._latest_authenticated_session = latest
                 pending = getattr(session, "_pending_totp_enrollment", None)
                 checkpoint(totp_secret=totp_secret, pending=pending if isinstance(pending, dict) else None)
+        web_access_token = access_token
+        refresh_token = None
+        id_token = None
+        platform_oauth = {
+            "status": "skipped",
+            "ok": True,
+            "message": "PLATFORM_OAUTH_ENABLED=False",
+        }
+        if oauth_enabled():
+            from core.platform_oauth import (
+                attempt_platform_oauth,
+                authorize_platform_in_protocol_session,
+            )
+            logger.info("[PlatformOAuth] 使用已登录注册会话继续授权：%s", email)
+            platform_tokens, platform_oauth = attempt_platform_oauth(
+                lambda: authorize_platform_in_protocol_session(session, email)
+            )
+            if platform_tokens:
+                access_token = platform_tokens["access_token"]
+                refresh_token = platform_tokens.get("refresh_token") or None
+                id_token = platform_tokens.get("id_token") or None
+                logger.info("[PlatformOAuth] 成功：%s，已取得 AT/RT", email)
+            else:
+                logger.warning("[PlatformOAuth] 失败：%s，本次推送将要求 RT", email)
         pending_totp = getattr(session, "_pending_totp_enrollment", None)
         from core.email_provider import resolve_email_source
         account_id = save_account_data(
@@ -708,21 +772,26 @@ def run_registration(
                 "sentinel_sid": getattr(session, "sentinel_sid", None),
                 "browser_profile": getattr(session, "browser_profile", None),
                 "registration_password": registration_password,
+                "refresh_token": refresh_token,
+                "id_token": id_token,
+                "platform_oauth": platform_oauth,
                 # 激活结果不明确时保留恢复材料，不将未确认 secret 标成已启用。
                 "pending_totp_enrollment": pending_totp if isinstance(pending_totp, dict) else None,
                 "codex": codex_result,
             },
         )
 
-        logger.info(f"[完成] {email}，账号ID={account_id}，Token={access_token[:16]}...")
+        logger.info(f"[完成] {email}，账号ID={account_id}")
 
         # ==================== 阶段9: 后置自动触发 flow ====================
         # 只有走完回调、拿到 token 并保存成功的账号，才会触发 flow。
         # flow 请求不影响账号保存状态，但会记录结果并参与批量统计。
         flow_result = {"status": "skipped", "ok": False, "message": "未触发"}
         try:
-            from core.flow_trigger import trigger_flow
-            flow_result = trigger_flow(access_token)
+            from core.registration_output import ephemeral_registration
+            if not ephemeral_registration():
+                from core.flow_trigger import trigger_flow
+                flow_result = trigger_flow(web_access_token)
         except StopRequested:
             raise
         except Exception as exc:
@@ -741,21 +810,25 @@ def run_registration(
                 f"原因={flow_result.get('message')}"
             )
 
-        logger.debug(f"[完成] TOTP Secret: {totp_secret or '(未设置)'}")
+        logger.debug("[完成] 2FA 已设置: %s", bool(totp_secret))
 
-        # 注册任务的成功判定：账号本身(注册+token)+Codex 授权都成功才算 success。
-        # Codex 失败时账号仍保存（token 拿到了、有补跑机会），但任务状态标失败，
-        # 让 WebUI 任务表能清楚区分"完整成功"和"差 Codex"两种结果。
+        # 开启 platform OAuth RT 时优先使用 OAuth 返回的 AT/RT；失败由推送收尾回退 websession AT。
+        from core.platform_oauth import oauth_rt_satisfied
         codex_ok = codex_result.get("ok") or codex_result.get("status") == "skipped"
-        task_success = codex_ok
+        oauth_ok = oauth_rt_satisfied(platform_oauth)
+        task_success = codex_ok and oauth_ok
         task_error = None
-        if not task_success:
+        if not oauth_ok:
+            task_error = f"Platform OAuth 未完成: {platform_oauth.get('message', '未知')}"
+            logger.warning(f"[任务结果] {email} 账号已保存但任务标失败，原因: {task_error}")
+        elif not codex_ok:
             task_error = f"Codex 未完成: {codex_result.get('message', '未知')}"
             logger.warning(f"[任务结果] {email} 账号已保存但任务标失败，原因: {task_error}")
 
         return {"success": task_success, "email": email, "account_id": account_id,
                 "access_token": access_token, "totp_secret": totp_secret,
                 "flow": flow_result, "codex": codex_result,
+                "platform_oauth": platform_oauth,
                 "error": task_error}
 
     except Exception as e:
@@ -777,7 +850,13 @@ def run_registration(
                     )
                     logger.warning(f"[邮箱:{src}] {email} 账号已废弃，标记为 failed，不再重新注册")
                 elif credentials_saved or password_saved or resume_registration:
-                    logger.info("[注册] 已保存可恢复凭证，保留账号和邮箱状态供继续注册/补跑：%s", email)
+                    from core.registration_output import ephemeral_registration
+                    if ephemeral_registration():
+                        if not credentials_saved:
+                            release_email(email, status="failed", note="注册中断，临时凭证已释放")
+                        logger.info("[注册] 临时凭证交由推送收尾，不保存账号: %s", email)
+                    else:
+                        logger.info("[注册] 已保存可恢复凭证，保留账号和邮箱状态供继续注册/补跑：%s", email)
                 elif create_acknowledged:
                     src = release_email(
                         email, status="failed",
@@ -833,11 +912,11 @@ def main():
 
     if args.workers > 1:
         batch_dir = create_batch_archive_dir(args.count, args.workers)
-        logger.info("[批量] 账号数据将直接写入 SQLite")
+        logger.info("[批量] 注册完成后按配置推送")
         results = run_parallel_batch(args.count, args.workers, args.delay, args.continue_on_fail, batch_dir)
     else:
         batch_dir = create_batch_archive_dir(args.count, args.workers)
-        logger.info("[批量] 账号数据将直接写入 SQLite")
+        logger.info("[批量] 注册完成后按配置推送")
         results = run_serial_batch(args.count, args.delay, args.continue_on_fail, batch_dir)
 
     success_count = sum(1 for r in results if _is_success(r))
@@ -874,6 +953,9 @@ def main():
         and r["codex"].get("status") == "skipped"
     )
     logger.info(f"[批量] 完成：成功 {success_count} / 尝试 {len(results)} / 目标 {args.count}")
+    logger.info("[批量] 推送：成功 %s / 失败 %s",
+                sum(r.get("push", {}).get("status") == "success" for r in results),
+                sum(r.get("push", {}).get("status") == "failed" for r in results))
     if success_count:
         logger.info(
             f"[批量] Flow：成功 {flow_success_count} / 失败 {flow_failed_count} / 跳过 {flow_skipped_count}"
@@ -905,8 +987,9 @@ def run_one_batch_item(index: int, total: int, batch_dir=None) -> dict:
 def run_serial_batch(count: int, delay: float, continue_on_fail: bool, batch_dir=None) -> list[dict]:
     """按原有串行方式执行批量注册。"""
     results = []
+    run_item = bind_batch_policy(run_one_batch_item)
     for index in range(count):
-        result = run_one_batch_item(index, count, batch_dir)
+        result = run_item(index, count, batch_dir)
         results.append(result)
         if not _is_success(result) and not continue_on_fail:
             logger.error("[批量] 当前账号失败，已停止。需要继续跑可加 --continue-on-fail")
@@ -935,11 +1018,13 @@ def run_parallel_batch(
     next_index = 0
     stop_submitting = False
 
+    run_item = bind_batch_policy(run_one_batch_item)
+
     def submit_next(executor: ThreadPoolExecutor) -> bool:
         nonlocal next_index
         if stop_submitting or next_index >= count:
             return False
-        future = executor.submit(run_one_batch_item, next_index, count, batch_dir)
+        future = executor.submit(run_item, next_index, count, batch_dir)
         future_to_index[future] = next_index
         next_index += 1
         if delay > 0 and next_index < count:

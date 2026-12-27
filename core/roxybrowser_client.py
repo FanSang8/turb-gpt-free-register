@@ -630,7 +630,9 @@ class RoxyBrowserClient:
 
     def cleanup_profile(self, opened: RoxyOpenResult | None) -> None:
         """任务结束清理：关闭窗口；一号一环境时删除本轮创建的 Profile。"""
-        keep_open = bool(getattr(_cfg, "ROXY_KEEP_BROWSER_OPEN", False))
+        from core.registration_output import ephemeral_registration
+        ephemeral = ephemeral_registration()
+        keep_open = not ephemeral and bool(getattr(_cfg, "ROXY_KEEP_BROWSER_OPEN", False))
         try:
             if not opened or not opened.profile_id:
                 return
@@ -638,8 +640,10 @@ class RoxyBrowserClient:
                 self.close_profile(opened.profile_id)
 
             should_delete = (
-                bool(getattr(_cfg, "ROXY_ONE_PROFILE_PER_ACCOUNT", True))
-                and bool(getattr(_cfg, "ROXY_DELETE_PROFILE_AFTER_RUN", True))
+                (ephemeral or (
+                    bool(getattr(_cfg, "ROXY_ONE_PROFILE_PER_ACCOUNT", True))
+                    and bool(getattr(_cfg, "ROXY_DELETE_PROFILE_AFTER_RUN", True))
+                ))
                 and bool(opened.created_by_run)
             )
             if should_delete:

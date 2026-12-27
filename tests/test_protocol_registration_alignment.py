@@ -414,6 +414,9 @@ class RegistrationChainTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
+        stack.enter_context(patch("config.push_to_api.REGISTER_PUSH_ONLY", False))
+        stack.enter_context(patch("config.push_to_api.PLATFORM_OAUTH_ENABLED", False))
+        stack.enter_context(patch("config.push_to_api.PUSH_API_URL", ""))
         self.patches = {}
         for name in ('BrowserSession', 'human_delay', 'network_preflight', 'get_providers', 'get_csrf_token',
                      'signin_openai', 'follow_authorize', 'navigate_create_account_password',
@@ -477,6 +480,37 @@ class RegistrationChainTests(unittest.TestCase):
         with self.assertRaises(StopRequested):
             self.run_registration()
         self.patches['save_account_data'].assert_not_called()
+
+    def test_platform_oauth_replaces_websession_token_when_enabled(self):
+        p = self.patches
+        p['fetch_session'].return_value = {'accessToken': 'web-token', 'user': {'email': 'a@example.com'}}
+        oauth_tokens = {
+            'access_token': 'platform-at', 'refresh_token': 'platform-rt',
+            'id_token': 'platform-id', 'account_id': 'acct-123', 'expires_at': 4102444800,
+        }
+        with patch('config.push_to_api.PLATFORM_OAUTH_ENABLED', True), \
+             patch('core.platform_oauth.authorize_platform_in_protocol_session',
+                   return_value=oauth_tokens) as oauth:
+            result = self.run_registration()
+        self.assertTrue(result['success'])
+        oauth.assert_called_once_with(p['BrowserSession'].return_value, 'a@example.com')
+        kwargs = p['save_account_data'].call_args.kwargs
+        self.assertEqual(kwargs['access_token'], 'platform-at')
+        self.assertEqual(kwargs['extra']['refresh_token'], 'platform-rt')
+        self.assertEqual(kwargs['extra']['id_token'], 'platform-id')
+        self.assertEqual(kwargs['extra']['platform_oauth']['status'], 'success')
+        self.assertTrue(kwargs['extra']['platform_oauth']['has_refresh_token'])
+
+    def test_platform_oauth_failure_marks_registration_failed(self):
+        p = self.patches
+        p['fetch_session'].return_value = {'accessToken': 'web-token', 'user': {'email': 'a@example.com'}}
+        with patch('config.push_to_api.PLATFORM_OAUTH_ENABLED', True), \
+             patch('core.platform_oauth.authorize_platform_in_protocol_session',
+                   side_effect=RuntimeError('callback timeout')):
+            result = self.run_registration()
+        self.assertFalse(result['success'])
+        self.assertIn('Platform OAuth 未完成', result['error'])
+        self.assertEqual(result['platform_oauth']['status'], 'failed')
 
     def test_codex_runs_after_password_and_secret_checkpoints(self):
         p = self.patches

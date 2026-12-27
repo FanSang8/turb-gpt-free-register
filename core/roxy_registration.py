@@ -13,6 +13,7 @@ from typing import Callable
 from config import roxybrowser as _cfg
 from config import twofa as _twofa_cfg
 from core.account_export import save_account_data, post_register_dwell
+from core.registration_output import capture_account, ephemeral_registration
 from core.browser_data_saver import BrowserDataSaver
 from core.browser_traffic import SeleniumTrafficTracker, merge_proxy_transport_traffic
 from core.roxy_asset_cache import RoxyLocalAssetCache
@@ -2478,12 +2479,48 @@ def run_roxy_registration(
         session_info = _fetch_chatgpt_session(driver, timeout=120)
         _traffic_checkpoint()
         access_token = session_info["accessToken"]
+        effective_proxy = ((opened.raw or {}).get("proxy_pool_target") if opened else None) or proxy or None
+        refresh_token = None
+        id_token = None
+        platform_oauth = {
+            "status": "skipped",
+            "ok": True,
+            "message": "PLATFORM_OAUTH_ENABLED=False",
+        }
+        from config.batch_policy import oauth_enabled
+        from config import push_to_api as _push_cfg
+        if oauth_enabled():
+            from core.platform_oauth import attempt_platform_oauth, authorize_platform_in_selenium
+            logger.info("[Roxy注册][PlatformOAuth] 使用当前注册会话继续授权：%s", email)
+            platform_tokens, platform_oauth = attempt_platform_oauth(
+                lambda: authorize_platform_in_selenium(
+                    driver,
+                    email,
+                    proxy=effective_proxy,
+                    timeout=int(getattr(_push_cfg, "PLATFORM_OAUTH_TIMEOUT", 90) or 90),
+                    label="Roxy",
+                )
+            )
+            if platform_tokens:
+                access_token = platform_tokens["access_token"]
+                refresh_token = platform_tokens.get("refresh_token") or None
+                id_token = platform_tokens.get("id_token") or None
+                logger.info("[Roxy注册][PlatformOAuth] 成功：%s，已取得 AT/RT", email)
+            else:
+                logger.warning("[Roxy注册][PlatformOAuth] 失败：%s，本次推送将要求 RT", email)
+        if ephemeral_registration():
+            capture_account(
+                email=email, access_token=access_token, email_source=resolve_email_source(email),
+                proxy_used=effective_proxy,
+                refresh_token=refresh_token, id_token=id_token,
+                platform_oauth=platform_oauth,
+            )
         logger.info("[Roxy注册] 已拿到 accessToken：%s", email)
         _check_manual_stop()
         # 已拿到 accessToken 后不再需要 ChatGPT 应用壳；Codex 复用当前窗口时保留完整页面。
         try:
             from config import codex as _codex_deep_cfg
-            if not bool(getattr(_codex_deep_cfg, "ENABLE_CODEX_AUTO", False)) and data_saver is not None:
+            if (ephemeral_registration() or not bool(getattr(_codex_deep_cfg, "ENABLE_CODEX_AUTO", False))) and data_saver is not None:
                 data_saver.enable_post_auth_deep_mode(driver)
                 # 不需要 Codex 时切到本地空白页，停止 ChatGPT SPA 的轮询、遥测
                 # 和懒加载资源；accessToken 已经在上一步落盘所需数据中取得。
@@ -2506,7 +2543,7 @@ def run_roxy_registration(
         }
         try:
             from config import codex as _codex_cfg
-            if bool(getattr(_codex_cfg, "ENABLE_CODEX_AUTO", False)):
+            if not ephemeral_registration() and bool(getattr(_codex_cfg, "ENABLE_CODEX_AUTO", False)):
                 # 注册流程本身已创建 Roxy 一号一环境。这里不能再新建第二个 Roxy 环境；
                 # 复用当前注册窗口，先清理 Cookie/session/localStorage/cache，再开始 Codex 授权。
                 from core.roxy_codex_oauth import run_roxy_codex_oauth
@@ -2527,7 +2564,8 @@ def run_roxy_registration(
             codex_result = {"status": "failed", "ok": False, "message": f"{type(exc).__name__}: {str(exc)[:180]}"}
 
         # 统计注册浏览器关闭前的完整会话；注册后停留期间的网络请求也计入。
-        post_register_dwell(email, label="Roxy注册")
+        if not ephemeral_registration():
+            post_register_dwell(email, label="Roxy注册")
         _traffic_checkpoint()
         if asset_cache is not None:
             asset_cache_snapshot = asset_cache.stop()
@@ -2545,7 +2583,7 @@ def run_roxy_registration(
             access_token=access_token,
             totp_secret=totp_secret,
             email_source=resolve_email_source(email),
-            proxy_used=((opened.raw or {}).get("proxy_pool_target") if opened else None) or proxy or None,
+            proxy_used=effective_proxy,
             batch_dir=batch_dir,
             extra={
                 "user": session_info.get("user"),
@@ -2553,20 +2591,32 @@ def run_roxy_registration(
                 "expires": session_info.get("expires"),
                 "roxybrowser": {"profile_id": opened.profile_id, "open_result": opened.raw},
                 "registration_password": openai_password,
+                "refresh_token": refresh_token,
+                "id_token": id_token,
+                "platform_oauth": platform_oauth,
                 "codex": codex_result,
                 "network_traffic": network_traffic,
             },
         )
+        from core.platform_oauth import oauth_rt_satisfied
         codex_ok = codex_result.get("ok") or codex_result.get("status") == "skipped"
+        oauth_ok = oauth_rt_satisfied(platform_oauth)
+        task_ok = codex_ok and oauth_ok
+        task_error = None
+        if not oauth_ok:
+            task_error = f"Platform OAuth 未完成: {platform_oauth.get('message', '未知')}"
+        elif not codex_ok:
+            task_error = f"Codex 未完成: {codex_result.get('message')}"
         return {
-            "success": bool(codex_ok),
+            "success": bool(task_ok),
             "email": email,
             "account_id": account_id,
             "access_token": access_token,
             "totp_secret": totp_secret,
             "codex": codex_result,
+            "platform_oauth": platform_oauth,
             "network_traffic": network_traffic,
-            "error": None if codex_ok else f"Codex 未完成: {codex_result.get('message')}",
+            "error": task_error,
         }
     except Exception as exc:
         if asset_cache is not None and asset_cache_snapshot is None:
@@ -2582,11 +2632,14 @@ def run_roxy_registration(
         _merge_proxy_transport_traffic()
         if data_saver is not None:
             data_saver.stop()
+        from core.registration_service import StopRequested
+        if isinstance(exc, StopRequested):
+            raise
         logger.error("[Roxy注册] 失败：%s: %s", type(exc).__name__, exc)
         logger.debug("[Roxy注册] 失败详情", exc_info=True)
         # 未确认创建前回收邮箱；确认后避免重复使用。
         try:
-            if email:
+            if email and not (ephemeral_registration() and locals().get("access_token")):
                 from core.email_provider import release_email
                 release_email(email, status="failed" if create_acknowledged else "available", note=f"Roxy注册失败: {str(exc)[:180]}")
         except Exception:
@@ -2610,10 +2663,10 @@ def run_roxy_registration(
                 pass
         if data_saver is not None:
             data_saver.stop()
-        if driver and not bool(_cfg.ROXY_KEEP_BROWSER_OPEN):
+        if driver and (ephemeral_registration() or not bool(_cfg.ROXY_KEEP_BROWSER_OPEN)):
             try:
                 driver.quit()
             except Exception:
                 pass
-        if not bool(_cfg.ROXY_KEEP_BROWSER_OPEN):
+        if ephemeral_registration() or not bool(_cfg.ROXY_KEEP_BROWSER_OPEN):
             client.cleanup_profile(opened)
