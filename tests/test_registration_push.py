@@ -127,6 +127,48 @@ def test_failed_push_never_echoes_credentials(monkeypatch, body, status):
     assert "access_token" not in result["message"]
 
 
+def test_receiver_post_import_check_errors_are_success_warnings(monkeypatch):
+    secret_token = "super-secret-token-" + "x" * 80
+    body = {
+        "added": 1,
+        "skipped": 0,
+        "refreshed": 0,
+        "errors": [{
+            "token": secret_token,
+            "error": f"quota check failed: proxy=https://user:secret@proxy.example token={secret_token}",
+        }],
+    }
+    monkeypatch.setattr(push_to_api.requests, "post", Mock(return_value=response(body)))
+
+    result = push_to_api.push_account(
+        email="saved@example.com", access_token="test-token", refresh_token="test-refresh-token"
+    )
+
+    assert result["ok"] is True
+    assert result["status"] == "success"
+    assert "added=1" in result["message"]
+    assert "后续检查警告=1" in result["message"]
+    assert "quota check failed" in result["message"]
+    assert "user:secret@" not in result["message"]
+    assert secret_token not in result["message"]
+    assert "test-refresh-token" not in result["message"]
+
+
+@pytest.mark.parametrize("body", [
+    {"added": 1, "ok": False, "errors": []},
+    {"added": 1, "success": False, "errors": []},
+    {"added": 1, "error": "rejected"},
+    {"added": 0, "skipped": 0, "refreshed": 0, "errors": [{"error": "rejected"}]},
+])
+def test_receiver_explicit_failure_or_zero_import_stays_failed(monkeypatch, body):
+    monkeypatch.setattr(push_to_api.requests, "post", Mock(return_value=response(body)))
+
+    result = push_to_api.push_account(email="x@example.com", access_token="test-token")
+
+    assert result["ok"] is False
+    assert result["status"] == "failed"
+
+
 def test_transport_timeout_is_redacted(monkeypatch):
     monkeypatch.setattr(push_to_api.requests, "post",
                         Mock(side_effect=requests.Timeout("https://user:secret@host token=secret")))

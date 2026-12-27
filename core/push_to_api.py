@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -10,6 +11,34 @@ import requests
 from config import push_to_api as _cfg
 
 logger = logging.getLogger(__name__)
+
+
+def _response_count(body: dict, key: str) -> int:
+    try:
+        return max(0, int(body.get(key) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _warning_count(value: Any) -> int:
+    if isinstance(value, list):
+        return len(value)
+    return 1 if value else 0
+
+
+def _warning_summary(value: Any) -> str:
+    items = value if isinstance(value, list) else [value]
+    parts = []
+    for item in items[:3]:
+        if isinstance(item, dict):
+            item = item.get("error") or item.get("message") or item.get("detail")
+        text = str(item or "").strip()
+        if not text:
+            continue
+        text = re.sub(r"(?P<scheme>https?|socks5h?)://[^/@\s]+@", r"\g<scheme>://***@", text)
+        text = re.sub(r"[A-Za-z0-9._~-]{40,}", "<redacted>", text)
+        parts.append(text[:160])
+    return "; ".join(parts)
 
 
 def validate_push_config() -> str:
@@ -88,16 +117,28 @@ def push_account(
                 return {"ok": False, "status": "failed", "message": "接收端未返回导入结果"}
             if not any(key in body for key in ("added", "refreshed", "skipped", "ok", "success")):
                 return {"ok": False, "status": "failed", "message": "接收端未返回导入结果"}
-            failures = body.get("errors") or body.get("error")
-            if failures or body.get("ok") is False or body.get("success") is False:
+            if body.get("error") or body.get("ok") is False or body.get("success") is False:
                 return {"ok": False, "status": "failed", "message": "接收端拒绝导入账号"}
-            added = body.get("added")
-            if added is not None and not any(body.get(key) for key in ("added", "refreshed", "skipped")):
+            added = _response_count(body, "added")
+            skipped = _response_count(body, "skipped")
+            refreshed = _response_count(body, "refreshed")
+            imported = added + skipped + refreshed
+            warnings = body.get("errors")
+            warning_count = _warning_count(warnings)
+            if warning_count and not imported:
+                return {"ok": False, "status": "failed", "message": "接收端拒绝导入账号"}
+            if body.get("added") is not None and not imported and not warning_count:
                 return {"ok": False, "status": "failed", "message": "接收端未导入账号"}
+            if warning_count:
+                detail = _warning_summary(warnings)
+                message = f"added={added}; 后续检查警告={warning_count}"
+                if detail:
+                    message += f": {detail}"
+                return {"ok": True, "status": "success", "message": message[:500]}
             return {
                 "ok": True,
                 "status": "success",
-                "message": f"added={added}" if added is not None else f"HTTP {response.status_code}",
+                "message": f"added={added}" if body.get("added") is not None else f"HTTP {response.status_code}",
             }
         message = f"HTTP {response.status_code}"
     except Exception as exc:
