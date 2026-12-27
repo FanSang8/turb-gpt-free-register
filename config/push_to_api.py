@@ -3,7 +3,7 @@ from config.batch_policy import configured_oauth_enabled
 from config.env_loader import env_value
 
 REGISTER_PUSH_ONLY = True
-PLATFORM_OAUTH_TIMEOUT = 90
+PLATFORM_OAUTH_TIMEOUT = 180
 PUSH_API_URL = ""
 PUSH_API_TOKEN = ""
 PUSH_API_TIMEOUT = 15

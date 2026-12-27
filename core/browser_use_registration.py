@@ -2825,26 +2825,23 @@ def run_browser_use_registration(
             from config.batch_policy import oauth_enabled
             from config import push_to_api as _push_cfg
             if oauth_enabled():
-                from core.platform_oauth import attempt_platform_oauth, authorize_platform_in_playwright
+                from core.receiver_oauth_bridge import run_receiver_oauth_in_playwright
                 cloud_label = "Skyvern" if provider_prefix == "skyvern" else "BrowserUse"
-                logger.info("[BrowserUse][PlatformOAuth] 使用当前注册会话继续授权：%s", email)
-                platform_tokens, platform_oauth = attempt_platform_oauth(
-                    lambda: authorize_platform_in_playwright(
-                        page,
-                        context,
-                        email,
-                        timeout=int(getattr(_push_cfg, "PLATFORM_OAUTH_TIMEOUT", 90) or 90),
-                        label=cloud_label,
-                        excluded_otp_codes={current_otp} if current_otp else None,
-                    )
+                logger.info("[BrowserUse][ReceiverOAuth] 使用接收端 OAuth 链接继续授权：%s", email)
+                platform_oauth = run_receiver_oauth_in_playwright(
+                    page,
+                    context,
+                    email,
+                    password=openai_password or "",
+                    email_source=resolve_email_source(email),
+                    excluded_otp_codes={current_otp} if current_otp else None,
+                    timeout=int(getattr(_push_cfg, "PLATFORM_OAUTH_TIMEOUT", 90) or 90),
+                    label=cloud_label,
                 )
-                if platform_tokens:
-                    access_token = platform_tokens["access_token"]
-                    refresh_token = platform_tokens.get("refresh_token") or None
-                    id_token = platform_tokens.get("id_token") or None
-                    logger.info("[BrowserUse][PlatformOAuth] 成功：%s，已取得 AT/RT", email)
+                if platform_oauth.get("ok"):
+                    logger.info("[BrowserUse][ReceiverOAuth] 成功：%s", email)
                 else:
-                    logger.warning("[BrowserUse][PlatformOAuth] 失败：%s，本次推送将要求 RT", email)
+                    logger.warning("[BrowserUse][ReceiverOAuth] 失败：%s", platform_oauth.get("message"))
 
             if _twofa_cfg.ENABLE_2FA:
                 logger.warning("[BrowserUse] 当前路径暂不自动设置 2FA，已跳过")

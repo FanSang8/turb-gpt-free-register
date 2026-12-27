@@ -40,11 +40,11 @@ EDITABLE_FIELDS = [
     },
     {
         "key": "PLATFORM_OAUTH_ENABLED", "file": "push_to_api.py", "type": "bool", "group": "账号推送",
-        "label": "需要 platform OAuth RT", "help": "默认关闭。开关只影响新建批次，排队和运行中的任务沿用创建时的设置。开启后需要邮箱验证码时自动取码；超时或网络失败时自动回退并推送 Web Session AT，身份/安全校验失败时不推送。",
+        "label": "需要 platform OAuth RT", "help": "默认关闭。开启后向推送接收端的 /api/accounts/oauth/start 获取授权链接，在当前注册浏览器重新完成密码/TOTP/原邮箱验证码，再把回调提交给 /api/accounts/oauth/finish；由接收端换 token 并导入。失败时任务标记失败，不回退 Web Session 推送。",
     },
     {
         "key": "PLATFORM_OAUTH_TIMEOUT", "file": "push_to_api.py", "type": "int", "group": "账号推送",
-        "label": "platform OAuth 超时(秒)", "help": "等待 workspace/consent 自动确认和 platform callback 的最长时间，默认 90 秒。",
+        "label": "platform OAuth 超时(秒)", "help": "等待接收端授权流程、重新登录和回调的最长时间，默认 180 秒，实际执行至少等待 180 秒。",
     },
     {
         "key": "PUSH_API_URL", "file": "push_to_api.py", "type": "str", "group": "账号推送",

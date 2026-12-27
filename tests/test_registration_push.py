@@ -385,7 +385,7 @@ def test_roxy_real_dispatch_skips_codex_and_pushes_after_cleanup(monkeypatch):
     codex_run.assert_not_called()
 
 
-def test_roxy_platform_oauth_replaces_websession_token_before_push(monkeypatch):
+def test_roxy_receiver_oauth_imports_without_local_token_push(monkeypatch):
     from config import roxybrowser, codex
     from core import roxy_registration as roxy
     from core.roxybrowser_client import RoxyOpenResult
@@ -416,27 +416,29 @@ def test_roxy_platform_oauth_replaces_websession_token_before_push(monkeypatch):
     codex_run = Mock(side_effect=AssertionError("must skip Codex"))
     monkeypatch.setattr("core.roxy_codex_oauth.run_roxy_codex_oauth", codex_run)
     oauth = Mock(return_value={
-        "access_token": "platform-at", "refresh_token": "platform-rt",
-        "id_token": "platform-id", "account_id": "acct-123", "expires_at": 4102444800,
+        "status": "success", "ok": True, "message": "added=1",
+        "delivery": "receiver_oauth", "has_refresh_token": True,
+        "receiver_import": {"ok": True, "status": "success", "message": "added=1"},
     })
-    monkeypatch.setattr("core.platform_oauth.authorize_platform_in_selenium", oauth)
-    def push(**kwargs):
-        events.append("push")
-        return {"ok": True, "status": "success", "message": "added=1"}
-    push_mock = Mock(side_effect=push)
+    monkeypatch.setattr("core.receiver_oauth_bridge.run_receiver_oauth_in_selenium", oauth)
+    push_mock = Mock(side_effect=AssertionError("receiver OAuth already imported the account"))
     monkeypatch.setattr(push_to_api, "push_account", push_mock)
 
     result = main.run_registration("fresh@outlook.com", "Test", otp_code="123456")
 
     assert result["success"] is True
     assert result["platform_oauth"]["status"] == "success"
-    assert events == ["cleanup", "push"]
+    assert result["platform_oauth"]["delivery"] == "receiver_oauth"
+    assert result["push"]["status"] == "success"
+    assert events == ["cleanup"]
     oauth.assert_called_once()
-    kwargs = push_mock.call_args.kwargs
-    assert kwargs["access_token"] == "platform-at"
-    assert kwargs["refresh_token"] == "platform-rt"
-    assert kwargs["id_token"] == "platform-id"
-    assert "password" not in kwargs
+    call = oauth.call_args
+    assert call.args[0] is driver
+    assert call.args[1] == "fresh@outlook.com"
+    assert call.kwargs["password"] == "test-password"
+    assert call.kwargs["excluded_otp_codes"] == {"123456"}
+    assert result["platform_oauth"]["has_refresh_token"] is True
+    push_mock.assert_not_called()
     codex_run.assert_not_called()
 
 

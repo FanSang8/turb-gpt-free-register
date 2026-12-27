@@ -751,23 +751,24 @@ def _run_registration(
         existing_otp = locals().get("current_otp")
         oauth_excluded_codes = {existing_otp} if existing_otp else None
         if oauth_enabled():
-            from core.platform_oauth import (
-                attempt_platform_oauth,
-                authorize_platform_in_protocol_session,
+            from core.email_provider import resolve_email_source
+            from core.receiver_oauth_bridge import run_receiver_oauth_with_camoufox
+            from config import push_to_api as _push_cfg
+            logger.info("[ReceiverOAuth] 使用接收端 OAuth 链接重新授权：%s", email)
+            platform_oauth = run_receiver_oauth_with_camoufox(
+                email,
+                password=registration_password or "",
+                proxy=getattr(session, "proxy_target", None),
+                email_source=resolve_email_source(email),
+                totp_secret=totp_secret,
+                excluded_otp_codes=oauth_excluded_codes,
+                timeout=int(getattr(_push_cfg, "PLATFORM_OAUTH_TIMEOUT", 90) or 90),
+                label="Protocol",
             )
-            logger.info("[PlatformOAuth] 使用已登录注册会话继续授权：%s", email)
-            platform_tokens, platform_oauth = attempt_platform_oauth(
-                lambda: authorize_platform_in_protocol_session(
-                    session, email, excluded_otp_codes=oauth_excluded_codes
-                )
-            )
-            if platform_tokens:
-                access_token = platform_tokens["access_token"]
-                refresh_token = platform_tokens.get("refresh_token") or None
-                id_token = platform_tokens.get("id_token") or None
-                logger.info("[PlatformOAuth] 成功：%s，已取得 AT/RT", email)
+            if platform_oauth.get("ok"):
+                logger.info("[ReceiverOAuth] 成功：%s", email)
             else:
-                logger.warning("[PlatformOAuth] 失败：%s，自动回退 Web Session AT", email)
+                logger.warning("[ReceiverOAuth] 失败：%s", platform_oauth.get("message"))
         pending_totp = getattr(session, "_pending_totp_enrollment", None)
         from core.email_provider import resolve_email_source
         account_id = save_account_data(

@@ -182,30 +182,21 @@ def run_browser_registration(
         from config.batch_policy import oauth_enabled
         from config import push_to_api as _push_cfg
         if oauth_enabled():
-            from core.platform_oauth import (
-                attempt_platform_oauth,
-                authorize_platform_in_selenium,
-                resolve_browser_oauth_proxy,
+            from core.receiver_oauth_bridge import run_receiver_oauth_in_selenium
+            logger.info("%s[ReceiverOAuth] 使用接收端 OAuth 链接继续授权：%s", prefix, email)
+            platform_oauth = run_receiver_oauth_in_selenium(
+                driver,
+                email,
+                password=openai_password or "",
+                email_source=resolve_email_source(email),
+                excluded_otp_codes={current_otp} if current_otp else None,
+                timeout=int(getattr(_push_cfg, "PLATFORM_OAUTH_TIMEOUT", 90) or 90),
+                label=label,
             )
-            oauth_proxy, recorded_proxy = resolve_browser_oauth_proxy(raw_info, proxy)
-            logger.info("%s[PlatformOAuth] 使用当前注册会话继续授权：%s", prefix, email)
-            platform_tokens, platform_oauth = attempt_platform_oauth(
-                lambda: authorize_platform_in_selenium(
-                    driver,
-                    email,
-                    proxy=oauth_proxy,
-                    timeout=int(getattr(_push_cfg, "PLATFORM_OAUTH_TIMEOUT", 90) or 90),
-                    label=label,
-                    excluded_otp_codes={current_otp} if current_otp else None,
-                )
-            )
-            if platform_tokens:
-                access_token = platform_tokens["access_token"]
-                refresh_token = platform_tokens.get("refresh_token") or None
-                id_token = platform_tokens.get("id_token") or None
-                logger.info("%s[PlatformOAuth] 成功：%s，已取得 AT/RT", prefix, email)
+            if platform_oauth.get("ok"):
+                logger.info("%s[ReceiverOAuth] 成功：%s", prefix, email)
             else:
-                logger.warning("%s[PlatformOAuth] 失败：%s，自动回退 Web Session AT", prefix, email)
+                logger.warning("%s[ReceiverOAuth] 失败：%s", prefix, platform_oauth.get("message"))
         logger.info("%s 已拿到 accessToken：%s", prefix, email)
 
         if _twofa_cfg.ENABLE_2FA:

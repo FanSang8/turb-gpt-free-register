@@ -481,36 +481,44 @@ class RegistrationChainTests(unittest.TestCase):
             self.run_registration()
         self.patches['save_account_data'].assert_not_called()
 
-    def test_platform_oauth_replaces_websession_token_when_enabled(self):
+    def test_receiver_oauth_keeps_websession_token_and_uses_receiver_import(self):
         p = self.patches
         p['fetch_session'].return_value = {'accessToken': 'web-token', 'user': {'email': 'a@example.com'}}
-        oauth_tokens = {
-            'access_token': 'platform-at', 'refresh_token': 'platform-rt',
-            'id_token': 'platform-id', 'account_id': 'acct-123', 'expires_at': 4102444800,
+        oauth_meta = {
+            'status': 'success', 'ok': True, 'message': 'added=1',
+            'delivery': 'receiver_oauth', 'has_refresh_token': True,
+            'receiver_import': {'ok': True, 'status': 'success', 'message': 'added=1'},
         }
         with patch('config.push_to_api.PLATFORM_OAUTH_ENABLED', True), \
-             patch('core.platform_oauth.authorize_platform_in_protocol_session',
-                   return_value=oauth_tokens) as oauth:
+             patch('core.receiver_oauth_bridge.run_receiver_oauth_with_camoufox',
+                   return_value=oauth_meta) as oauth:
             result = self.run_registration()
         self.assertTrue(result['success'])
-        oauth.assert_called_once_with(
-            p['BrowserSession'].return_value,
-            'a@example.com',
-            excluded_otp_codes={'123456'},
-        )
+        oauth.assert_called_once()
+        args, kwargs = oauth.call_args
+        self.assertEqual(args[0], 'a@example.com')
+        self.assertEqual(kwargs['password'], p['register_user'].call_args.args[2])
+        self.assertEqual(kwargs['excluded_otp_codes'], {'123456'})
+        self.assertEqual(kwargs['email_source'], 'test')
         kwargs = p['save_account_data'].call_args.kwargs
-        self.assertEqual(kwargs['access_token'], 'platform-at')
-        self.assertEqual(kwargs['extra']['refresh_token'], 'platform-rt')
-        self.assertEqual(kwargs['extra']['id_token'], 'platform-id')
+        self.assertEqual(kwargs['access_token'], 'web-token')
+        self.assertIsNone(kwargs['extra']['refresh_token'])
+        self.assertIsNone(kwargs['extra']['id_token'])
         self.assertEqual(kwargs['extra']['platform_oauth']['status'], 'success')
+        self.assertEqual(kwargs['extra']['platform_oauth']['delivery'], 'receiver_oauth')
         self.assertTrue(kwargs['extra']['platform_oauth']['has_refresh_token'])
 
     def test_platform_oauth_failure_marks_registration_failed(self):
         p = self.patches
         p['fetch_session'].return_value = {'accessToken': 'web-token', 'user': {'email': 'a@example.com'}}
+        failure = {
+            'status': 'failed', 'ok': False, 'message': 'callback timeout',
+            'delivery': 'receiver_oauth', 'failure_kind': 'timeout',
+            'receiver_import': {'ok': False, 'status': 'skipped', 'message': 'callback timeout'},
+        }
         with patch('config.push_to_api.PLATFORM_OAUTH_ENABLED', True), \
-             patch('core.platform_oauth.authorize_platform_in_protocol_session',
-                   side_effect=RuntimeError('callback timeout')):
+             patch('core.receiver_oauth_bridge.run_receiver_oauth_with_camoufox',
+                   return_value=failure):
             result = self.run_registration()
         self.assertFalse(result['success'])
         self.assertIn('Platform OAuth 未完成', result['error'])

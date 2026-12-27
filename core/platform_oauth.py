@@ -756,7 +756,14 @@ def _wait_after_oauth_otp_selenium(driver, deadline: float, max_wait: float = 12
     return False
 
 
-def _wait_for_oauth_otp(email: str, *, after_ts: float, used_codes: set[str], deadline: float) -> str:
+def _wait_for_oauth_otp(
+    email: str,
+    *,
+    after_ts: float,
+    used_codes: set[str],
+    deadline: float,
+    email_source: str | None = None,
+) -> str:
     from core.email_provider import wait_for_otp
     from core.task_control import check_stop_requested
 
@@ -767,10 +774,14 @@ def _wait_for_oauth_otp(email: str, *, after_ts: float, used_codes: set[str], de
         if remaining <= 0:
             raise OAuthDeadlineExceeded("等待 platform OAuth 邮箱验证码超时")
         try:
+            wait_kwargs = {}
+            if email_source:
+                wait_kwargs["email_source"] = email_source
             code = str(wait_for_otp(
                 email,
                 after_ts=after_ts,
                 max_wait=max(1, int(min(60, remaining))),
+                **wait_kwargs,
             ) or "").strip()
         except Exception as exc:
             if time.time() >= deadline - 1.0:

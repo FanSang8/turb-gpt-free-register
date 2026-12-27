@@ -97,6 +97,42 @@ def deliver_registration(result: dict, output: RegistrationOutput) -> dict:
     if isinstance(oauth_meta, dict):
         result["platform_oauth"] = dict(oauth_meta)
     result["registration_success"] = True
+
+    if isinstance(oauth_meta, dict) and oauth_meta.get("delivery") == "receiver_oauth":
+        oauth_required = oauth_rt_required()
+        oauth_ok = (not oauth_required) or oauth_rt_satisfied(oauth_meta)
+        imported = oauth_meta.get("receiver_import")
+        if oauth_ok and isinstance(imported, dict):
+            push = dict(imported)
+        else:
+            reason = str(oauth_meta.get("message") or "接收端 OAuth 未完成")
+            push = {
+                "ok": False,
+                "status": "failed" if isinstance(imported, dict) else "skipped",
+                "message": reason[:500],
+            }
+        result["push"] = push
+        logger.info("[Push] %s: %s (%s)", email, push.get("status"), push.get("message"))
+        if output.ephemeral:
+            succeeded = oauth_ok and push.get("ok") is True and push.get("status") == "success"
+            result["success"] = succeeded
+            result["error"] = None if succeeded else f"注册成功，OAuth 导入失败: {push.get('message')}"
+            try:
+                release_email(email, status="used", note=f"接收端 OAuth: {push.get('message')}")
+            except Exception:
+                logger.warning("[Push] 邮箱结算失败，重启后按任务记录恢复")
+            for key in (
+                "access_token", "refresh_token", "id_token",
+                "totp_secret", "codex", "_post_actions",
+            ):
+                result.pop(key, None)
+            result["account_id"] = None
+        else:
+            result["success"] = bool(result.get("success")) and oauth_ok
+            if not oauth_ok and not result.get("error"):
+                result["error"] = f"接收端 OAuth 未完成: {push.get('message')}"
+        return result
+
     oauth_required = oauth_rt_required()
     oauth_ok = oauth_rt_satisfied(oauth_meta) and bool(refresh_token)
     authorization_failed = oauth_required and not oauth_ok
