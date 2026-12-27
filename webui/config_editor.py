@@ -39,6 +39,14 @@ EDITABLE_FIELDS = [
         "label": "注册后仅推送", "help": "默认开启；新账号不保存到本地账号库，跳过 Codex、套餐查询及注册后停留。推送失败仍丢弃凭证，只保留任务结果。",
     },
     {
+        "key": "PLATFORM_OAUTH_ENABLED", "file": "push_to_api.py", "type": "bool", "group": "账号推送",
+        "label": "需要 platform OAuth RT", "help": "默认关闭。开关只影响新建批次，排队和运行中的任务沿用创建时的设置。开启后授权失败则自动回退并推送 Web Session AT。",
+    },
+    {
+        "key": "PLATFORM_OAUTH_TIMEOUT", "file": "push_to_api.py", "type": "int", "group": "账号推送",
+        "label": "platform OAuth 超时(秒)", "help": "等待 workspace/consent 自动确认和 platform callback 的最长时间，默认 90 秒。",
+    },
+    {
         "key": "PUSH_API_URL", "file": "push_to_api.py", "type": "str", "group": "账号推送",
         "label": "推送 URL", "help": "填写 chatgpt2api 服务根地址或完整 /api/accounts 地址。",
     },
@@ -1141,7 +1149,10 @@ def get_config() -> list[dict]:
         source = path.read_text(encoding="utf-8") if path.exists() else ""
         fallback = _parse_value_from_source(source, key, field["type"])
 
-        if key in env_file_values:
+        if key == "PLATFORM_OAUTH_ENABLED":
+            from config.batch_policy import configured_oauth_enabled
+            value = configured_oauth_enabled()
+        elif key in env_file_values:
             raw_env_value = env_file_values[key]
             if field["type"] == "list_str_multiline" and key in EXPLICIT_EMPTY_LIST_KEYS and str(raw_env_value).strip() == "":
                 value = []

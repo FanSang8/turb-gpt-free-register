@@ -24,6 +24,8 @@ def push_account(
     *,
     email: str,
     access_token: str,
+    refresh_token: str | None = None,
+    id_token: str | None = None,
     proxy_used: str | None = None,
     source_type: str = "web",
 ) -> dict[str, Any]:
@@ -58,9 +60,16 @@ def push_account(
         "type": "free",
         "source_type": str(source_type or "web").strip() or "web",
     }
+    if refresh_token:
+        account["refresh_token"] = str(refresh_token)
+    if id_token:
+        account["id_token"] = str(id_token)
     if proxy_used and _cfg.PUSH_API_INCLUDE_PROXY:
         account["proxy"] = proxy_used
     payload = {"accounts": [account]}
+    # Last cancellation checkpoint before handing the request to the transport.
+    from core.registration_service import check_stop_requested
+    check_stop_requested()
     try:
         response = requests.post(
             api_url,

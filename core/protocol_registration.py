@@ -48,14 +48,25 @@ def install_registration_checkpoint(session, email: str, session_info: dict,
     if ephemeral_registration():
         from core.email_provider import resolve_email_source
         from core.registration_output import capture_account
+        source = resolve_email_source(email)
         capture_account(email=email, access_token=access_token,
-                        email_source=resolve_email_source(email), proxy_used=session.proxy or None)
+                        email_source=source, proxy_used=session.proxy or None,
+                        totp_secret=getattr(session, "_registration_totp_secret", None))
         if password:
             session._registration_password = password
         def memory_checkpoint(*, totp_secret=None, pending=None):
             if totp_secret:
                 session._registration_totp_secret = totp_secret
             session._pending_totp_enrollment = pending
+            refreshed = getattr(session, "_latest_authenticated_session", None)
+            info = refreshed if isinstance(refreshed, dict) and refreshed.get("accessToken") else session_info
+            capture_account(
+                email=email,
+                access_token=info.get("accessToken") or access_token,
+                email_source=source,
+                proxy_used=session.proxy or None,
+                totp_secret=totp_secret or getattr(session, "_registration_totp_secret", None),
+            )
         session._registration_credential_checkpoint = memory_checkpoint
         return memory_checkpoint
     from core import db
@@ -118,7 +129,8 @@ def normalize_auth_url(value: str) -> str:
     url = urljoin(_AUTH + "/", value.strip())
     try:
         parsed = urlparse(url)
-        valid = (parsed.scheme == "https" and parsed.hostname in ("auth.openai.com", "chatgpt.com")
+        valid = (parsed.scheme == "https"
+                 and parsed.hostname in ("auth.openai.com", "chatgpt.com", "platform.openai.com")
                  and not parsed.username and not parsed.password and parsed.port in (None, 443))
     except ValueError:
         valid = False
@@ -151,6 +163,8 @@ def landing_step(url: str) -> str:
     path = parsed.path.rstrip("/") or "/"
     if parsed.hostname == "chatgpt.com":
         return "external_url" if path in ("/", "/api/auth/callback/openai") else "unknown"
+    if parsed.hostname == "platform.openai.com":
+        return "external_url" if path == "/auth/callback" else "unknown"
     if path == "/log-in/password":
         return "login_password"
     if path == "/log-in":

@@ -907,8 +907,13 @@ def save_account_data(
     返回新插入/更新的 row id。
     """
     from core.registration_output import capture_account
+    extra_data = extra if isinstance(extra, dict) else {}
     if capture_account(email=email, access_token=access_token,
-                       email_source=email_source, proxy_used=proxy_used):
+                       email_source=email_source, proxy_used=proxy_used,
+                       refresh_token=extra_data.get("refresh_token"),
+                       id_token=extra_data.get("id_token"),
+                       totp_secret=totp_secret,
+                       platform_oauth=extra_data.get("platform_oauth")):
         logger.info("[Save] 账号仅用于本次推送，不写入账号库: %s", email)
         return None
     from core.db import insert_account

@@ -170,6 +170,35 @@ def run_browser_registration(
 
         session_info = _fetch_chatgpt_session(driver, timeout=120)
         access_token = session_info["accessToken"]
+        effective_proxy = ((opened.raw or {}).get("proxy_pool_target") if opened else None) or proxy or None
+        refresh_token = None
+        id_token = None
+        platform_oauth = {
+            "status": "skipped",
+            "ok": True,
+            "message": "PLATFORM_OAUTH_ENABLED=False",
+        }
+        from config.batch_policy import oauth_enabled
+        from config import push_to_api as _push_cfg
+        if oauth_enabled():
+            from core.platform_oauth import attempt_platform_oauth, authorize_platform_in_selenium
+            logger.info("%s[PlatformOAuth] 使用当前注册会话继续授权：%s", prefix, email)
+            platform_tokens, platform_oauth = attempt_platform_oauth(
+                lambda: authorize_platform_in_selenium(
+                    driver,
+                    email,
+                    proxy=effective_proxy,
+                    timeout=int(getattr(_push_cfg, "PLATFORM_OAUTH_TIMEOUT", 90) or 90),
+                    label=label,
+                )
+            )
+            if platform_tokens:
+                access_token = platform_tokens["access_token"]
+                refresh_token = platform_tokens.get("refresh_token") or None
+                id_token = platform_tokens.get("id_token") or None
+                logger.info("%s[PlatformOAuth] 成功：%s，已取得 AT/RT", prefix, email)
+            else:
+                logger.warning("%s[PlatformOAuth] 失败：%s，自动回退 Web Session AT", prefix, email)
         logger.info("%s 已拿到 accessToken：%s", prefix, email)
 
         if _twofa_cfg.ENABLE_2FA:
@@ -219,7 +248,7 @@ def run_browser_registration(
             access_token=access_token,
             totp_secret=totp_secret,
             email_source=resolve_email_source(email),
-            proxy_used=((opened.raw or {}).get("proxy_pool_target") if opened else None) or proxy or None,
+            proxy_used=effective_proxy,
             batch_dir=batch_dir,
             extra={
                 "user": session_info.get("user"),
@@ -227,20 +256,32 @@ def run_browser_registration(
                 "expires": session_info.get("expires"),
                 metadata_key: {"profile_id": opened.profile_id, "open_result": opened.raw},
                 "registration_password": openai_password,
+                "refresh_token": refresh_token,
+                "id_token": id_token,
+                "platform_oauth": platform_oauth,
                 "codex": codex_result,
                 "network_traffic": network_traffic,
             },
         )
+        from core.platform_oauth import oauth_rt_satisfied
         codex_ok = codex_result.get("ok") or codex_result.get("status") == "skipped"
+        oauth_ok = oauth_rt_satisfied(platform_oauth)
+        task_ok = codex_ok and oauth_ok
+        task_error = None
+        if not oauth_ok:
+            task_error = f"Platform OAuth 未完成: {platform_oauth.get('message', '未知')}"
+        elif not codex_ok:
+            task_error = f"Codex 未完成: {codex_result.get('message')}"
         return {
-            "success": bool(codex_ok),
+            "success": bool(task_ok),
             "email": email,
             "account_id": account_id,
             "access_token": access_token,
             "totp_secret": totp_secret,
             "codex": codex_result,
+            "platform_oauth": platform_oauth,
             "network_traffic": network_traffic,
-            "error": None if codex_ok else f"Codex 未完成: {codex_result.get('message')}",
+            "error": task_error,
         }
     except Exception as exc:
         if traffic_tracker is not None:
@@ -255,6 +296,9 @@ def run_browser_registration(
                 data_saver.stop()
             except Exception:
                 logger.debug("%s 停止省流量统计失败", prefix, exc_info=True)
+        from core.registration_service import StopRequested
+        if isinstance(exc, StopRequested):
+            raise
         logger.error("%s 失败：%s: %s", prefix, type(exc).__name__, exc)
         logger.debug("%s 失败详情", prefix, exc_info=True)
         try:

@@ -14,6 +14,8 @@ from core import account_export, protocol_registration, push_to_api, registratio
 @pytest.fixture(autouse=True)
 def delivery_config(monkeypatch):
     monkeypatch.setattr(cfg, "REGISTER_PUSH_ONLY", True)
+    monkeypatch.setattr(cfg, "PLATFORM_OAUTH_ENABLED", False)
+    monkeypatch.setattr(cfg, "PLATFORM_OAUTH_TIMEOUT", 5)
     monkeypatch.setattr(cfg, "PUSH_API_URL", "https://receiver.example")
     monkeypatch.setattr(cfg, "PUSH_API_TOKEN", "test-admin-key")
     monkeypatch.setattr(cfg, "PUSH_API_INCLUDE_PROXY", True)
@@ -93,6 +95,29 @@ def test_delivery_omits_proxy_without_changing_captured_proxy(monkeypatch):
     }]}
 
 
+def test_push_contract_adds_oauth_rt_and_id_token_without_password(monkeypatch):
+    post = Mock(return_value=response())
+    monkeypatch.setattr(push_to_api.requests, "post", post)
+    result = push_to_api.push_account(
+        email="main@outlook.com",
+        access_token="oauth-at",
+        refresh_token="oauth-rt",
+        id_token="oauth-id",
+        source_type="web",
+    )
+    assert result["ok"] is True
+    account = post.call_args.kwargs["json"]["accounts"][0]
+    assert account == {
+        "email": "main@outlook.com",
+        "access_token": "oauth-at",
+        "refresh_token": "oauth-rt",
+        "id_token": "oauth-id",
+        "type": "free",
+        "source_type": "web",
+    }
+    assert "password" not in account
+
+
 @pytest.mark.parametrize("body,status", [({"errors": ["invalid"]}, 200), ({"added": 0}, 200),
                                         ({"ok": False}, 200), ({}, 401), ({}, 503), ({}, 302), ({}, 200)])
 def test_failed_push_never_echoes_credentials(monkeypatch, body, status):
@@ -148,6 +173,9 @@ def test_register_then_push_without_local_account_history(monkeypatch, delivered
     assert events == ["register", "browser_closed", "push", "used"]
     assert result["registration_success"] is True
     assert result["success"] is delivered
+    if not delivered:
+        assert result["push"]["status"] == "failed"
+        assert "推送失败" in result["error"]
     assert result["account_id"] is None
     assert "access_token" not in result and "totp_secret" not in result
     assert registration_output._CURRENT.get() is None
@@ -191,6 +219,90 @@ def test_cleanup_exception_after_token_does_not_lose_delivery(monkeypatch):
     push.assert_called_once()
 
 
+def test_enabled_platform_oauth_pushes_oauth_tokens(monkeypatch):
+    monkeypatch.setattr(cfg, "PLATFORM_OAUTH_ENABLED", True)
+    released = []
+    monkeypatch.setattr("core.email_provider.release_email",
+                        lambda email, **kw: released.append(kw["status"]))
+    oauth_meta = {
+        "status": "success", "ok": True, "message": "已取得 platform AT/RT",
+        "has_refresh_token": True, "has_id_token": True,
+    }
+
+    def register(**kwargs):
+        assert account_export.save_account_data(
+            "oauth@outlook.com", "oauth-at", email_source="remail",
+            proxy_used="http://proxy.example",
+            extra={
+                "registration_password": "must-not-be-captured",
+                "refresh_token": "oauth-rt",
+                "id_token": "oauth-id",
+                "platform_oauth": oauth_meta,
+            },
+        ) is None
+        return {"success": True, "email": "oauth@outlook.com", "account_id": None}
+
+    push = Mock(return_value={"ok": True, "status": "success", "message": "added=1"})
+    monkeypatch.setattr(main, "_run_registration", register)
+    monkeypatch.setattr(push_to_api, "push_account", push)
+
+    result = main.run_registration(None, "Test")
+
+    assert result["success"] is True
+    assert result["registration_success"] is True
+    assert result["platform_oauth"]["ok"] is True
+    assert result["platform_oauth"]["has_refresh_token"] is True
+    assert released == ["used"]
+    assert all(key not in result for key in ("access_token", "refresh_token", "id_token", "password"))
+    kwargs = push.call_args.kwargs
+    assert kwargs["access_token"] == "oauth-at"
+    assert kwargs["refresh_token"] == "oauth-rt"
+    assert kwargs["id_token"] == "oauth-id"
+    assert "password" not in kwargs
+
+
+def test_enabled_platform_oauth_failure_falls_back_to_websession_at(monkeypatch):
+    monkeypatch.setattr(cfg, "PLATFORM_OAUTH_ENABLED", True)
+    released = []
+    monkeypatch.setattr("core.email_provider.release_email",
+                        lambda email, **kw: released.append(kw["status"]))
+
+    def register(**kwargs):
+        account_export.save_account_data(
+            "failed-oauth@outlook.com", "websession-at", email_source="remail",
+            extra={
+                "platform_oauth": {
+                    "status": "failed", "ok": False,
+                    "failure_kind": "timeout", "message": "waiting callback timeout",
+                },
+            },
+        )
+        # A settings change must not silently downgrade an existing task.
+        monkeypatch.setattr(cfg, "PLATFORM_OAUTH_ENABLED", False)
+        return {"success": True, "email": "failed-oauth@outlook.com", "account_id": None}
+
+    push = Mock(return_value={"ok": True, "status": "success", "message": "added=1"})
+    monkeypatch.setattr(main, "_run_registration", register)
+    monkeypatch.setattr(push_to_api, "push_account", push)
+
+    result = main.run_registration(None, "Test")
+
+    push.assert_called_once()
+    kwargs = push.call_args.kwargs
+    assert kwargs["access_token"] == "websession-at"
+    assert kwargs["refresh_token"] is None
+    assert kwargs["id_token"] is None
+    assert "password" not in kwargs
+    assert result["registration_success"] is True
+    assert result["success"] is True
+    assert result["error"] is None
+    assert result["platform_oauth"]["status"] == "failed"
+    assert result["push"]["status"] == "success"
+    assert result["push"]["ok"] is True
+    assert released == ["used"]
+    assert "access_token" not in result
+
+
 def test_roxy_real_dispatch_skips_codex_and_pushes_after_cleanup(monkeypatch):
     from config import roxybrowser, codex
     from core import roxy_registration as roxy
@@ -231,6 +343,61 @@ def test_roxy_real_dispatch_skips_codex_and_pushes_after_cleanup(monkeypatch):
     codex_run.assert_not_called()
 
 
+def test_roxy_platform_oauth_replaces_websession_token_before_push(monkeypatch):
+    from config import roxybrowser, codex
+    from core import roxy_registration as roxy
+    from core.roxybrowser_client import RoxyOpenResult
+    monkeypatch.setattr(cfg, "PLATFORM_OAUTH_ENABLED", True)
+    monkeypatch.setattr(roxybrowser, "REGISTRATION_DRIVER", "roxy")
+    monkeypatch.setattr(codex, "ENABLE_CODEX_AUTO", True)
+    monkeypatch.setattr(roxybrowser, "ROXY_KEEP_BROWSER_OPEN", True)
+    events = []
+    client, driver = Mock(), Mock()
+    client.open_profile.return_value = RoxyOpenResult("test-profile", {}, created_by_run=True)
+    client.cleanup_profile.side_effect = lambda *a: events.append("cleanup")
+    monkeypatch.setattr(roxy, "RoxyBrowserClient", lambda: client)
+    monkeypatch.setattr(roxy, "_build_driver", lambda *a: driver)
+    for name in ("RoxyLocalAssetCache", "SeleniumTrafficTracker", "BrowserDataSaver"):
+        monkeypatch.setattr(roxy, name, Mock())
+    for name in ("_center_browser_window", "_safe_get", "_page_warmup", "_maybe_accept",
+                 "_check_manual_stop", "human_delay", "_clear_otp_inputs", "_type_otp", "_click_continue"):
+        monkeypatch.setattr(roxy, name, Mock())
+    monkeypatch.setattr(roxy, "_submit_email_and_wait_next", lambda *a, **kw: "otp")
+    monkeypatch.setattr(roxy, "_fill_password_page_if_present", lambda *a, **kw: "test-password")
+    monkeypatch.setattr(roxy, "_is_signup_password_page", lambda *a: False)
+    monkeypatch.setattr(roxy, "_wait_after_email_otp_submit", lambda *a, **kw: "accepted")
+    monkeypatch.setattr(roxy, "_complete_profile_page", lambda *a, **kw: True)
+    monkeypatch.setattr(roxy, "_fetch_chatgpt_session", lambda *a, **kw: {"accessToken": "websession-at"})
+    monkeypatch.setattr(roxy, "merge_proxy_transport_traffic", lambda *a, **kw: {})
+    monkeypatch.setattr(roxy, "resolve_email_source", lambda *a: "remail")
+    monkeypatch.setattr("core.email_provider.release_email", Mock())
+    codex_run = Mock(side_effect=AssertionError("must skip Codex"))
+    monkeypatch.setattr("core.roxy_codex_oauth.run_roxy_codex_oauth", codex_run)
+    oauth = Mock(return_value={
+        "access_token": "platform-at", "refresh_token": "platform-rt",
+        "id_token": "platform-id", "account_id": "acct-123", "expires_at": 4102444800,
+    })
+    monkeypatch.setattr("core.platform_oauth.authorize_platform_in_selenium", oauth)
+    def push(**kwargs):
+        events.append("push")
+        return {"ok": True, "status": "success", "message": "added=1"}
+    push_mock = Mock(side_effect=push)
+    monkeypatch.setattr(push_to_api, "push_account", push_mock)
+
+    result = main.run_registration("fresh@outlook.com", "Test", otp_code="123456")
+
+    assert result["success"] is True
+    assert result["platform_oauth"]["status"] == "success"
+    assert events == ["cleanup", "push"]
+    oauth.assert_called_once()
+    kwargs = push_mock.call_args.kwargs
+    assert kwargs["access_token"] == "platform-at"
+    assert kwargs["refresh_token"] == "platform-rt"
+    assert kwargs["id_token"] == "platform-id"
+    assert "password" not in kwargs
+    codex_run.assert_not_called()
+
+
 def test_consumed_account_cannot_be_registered_again_from_retry_button():
     from core.registration_service import get_retry_info
     info = get_retry_info({"id": 1, "status": "failed", "account_id": None,
@@ -254,6 +421,8 @@ def test_webui_blocks_jobs_before_purchasing_and_exposes_push_settings(monkeypat
     assert fields["REGISTER_PUSH_ONLY"]["value"] is True
     assert fields["PUSH_API_INCLUDE_PROXY"]["type"] == "bool"
     assert fields["PUSH_API_INCLUDE_PROXY"]["group"] == "账号推送"
+    assert fields["PLATFORM_OAUTH_ENABLED"]["label"] == "需要 platform OAuth RT"
+    assert "PLATFORM_OAUTH_TIMEOUT" in fields
     assert "REMAIL_PURCHASE_BATCH_SIZE" in fields
 
 

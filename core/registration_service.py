@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from config.batch_policy import bind_batch_policy
 from core import codex_retry_service, db
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,8 @@ _THREAD_CTX = threading.local()
 
 class StopRequested(RuntimeError):
     """用户手动停止注册任务。"""
+
+    registration_success = False
 
 
 def _activate_job(job_id: int) -> bool:
@@ -90,7 +93,8 @@ def is_stop_requested(job_id: int | None = None) -> bool:
         if ev and ev.is_set():
             return True
     job = db.get_job(int(job_id))
-    return bool(job and job.get("status") in ("stopping", "stopped", "cancelled"))
+    # A stop can arrive during the database read, before its status update commits.
+    return bool((ev and ev.is_set()) or (job and job.get("status") in ("stopping", "stopped", "cancelled")))
 
 
 def check_stop_requested() -> None:
@@ -387,11 +391,13 @@ def _run_one_job(job_id: int, log_file: str) -> None:
                     _release_unconsumed_job_email(email_to_handle, str(err))
                 log_logger.error(f"[Job {job_id}] 失败: {err}")
     except StopRequested as exc:
-        _release_unconsumed_job_email(email, str(exc))
+        if not exc.registration_success:
+            _release_unconsumed_job_email(email, str(exc))
         log_logger.warning(f"[Job {job_id}] 已停止: {exc}")
         _finish_active_job(
             job_id,
             status="stopped",
+            registration_success=exc.registration_success,
             error="用户手动停止",
             completed_at=datetime.now().isoformat(timespec="seconds"),
         )
@@ -494,10 +500,11 @@ def submit_registration(count: int = 1, email_source: str | None = None, workers
     with _executor_lock:
         executor = get_executor(max_workers=workers)
         effective_workers = get_executor_workers()
+        run_job = bind_batch_policy(_run_one_job)
         jobs = db.create_jobs(count=count, email_source=email_source)
         for job in jobs:
             try:
-                executor.submit(_run_one_job, job["id"], job["log_file"])
+                executor.submit(run_job, job["id"], job["log_file"])
             except Exception as exc:
                 db.update_job(
                     int(job["id"]),
@@ -557,6 +564,7 @@ def submit_registration_batch(
 def submit_registration_resume(account_id: int, workers: int | None = None,
                                source_job_id: int | None = None) -> dict:
     """续注册走正常任务队列/日志/停止控制，数据库按邮箱去重。"""
+    run_job = bind_batch_policy(_run_one_job)
     try:
         job, created = db.create_registration_resume_job(account_id, source_job_id)
     except LookupError as exc:
@@ -566,7 +574,7 @@ def submit_registration_resume(account_id: int, workers: int | None = None,
     if created:
         try:
             with _executor_lock:
-                get_executor(max_workers=workers).submit(_run_one_job, job['id'], job['log_file'])
+                get_executor(max_workers=workers).submit(run_job, job['id'], job['log_file'])
         except Exception as exc:
             db.update_job(job['id'], status='failed', expected_statuses=('pending',),
                           error=f"队列提交失败：{type(exc).__name__}: {exc}"[:500],
@@ -589,6 +597,7 @@ def submit_registration_resume_bulk(account_ids, workers=1) -> dict:
         return {"ok": False, "status": 400, "error": "workers 必须是 1-16 的整数"}
     created, reused, skipped, failed = [], [], [], []
     seen = set()
+    submit_one = bind_batch_policy(submit_registration_resume)
     for raw in account_ids:
         try:
             if isinstance(raw, bool) or str(int(raw)) != str(raw).strip() or int(raw) <= 0:
@@ -601,7 +610,7 @@ def submit_registration_resume_bulk(account_ids, workers=1) -> dict:
             continue
         seen.add(account_id)
         try:
-            result = submit_registration_resume(account_id, workers=workers)
+            result = submit_one(account_id, workers=workers)
         except Exception:
             logger.exception("[继续注册] 批量提交账号 #%s 失败", account_id)
             failed.append({"id": account_id, "reason": "任务提交异常"})
@@ -720,6 +729,7 @@ def retry_job(job_id: int, workers: int | None = None) -> dict:
             return {"ok": False, "error": "该账号正在补跑 Codex，请稍候", "status": 409}
         reserved_codex = True
 
+    run_job = bind_batch_policy(_run_one_job)
     try:
         job, created = db.create_retry_job(
             int(job_id),
@@ -758,7 +768,7 @@ def retry_job(job_id: int, workers: int | None = None) -> dict:
             if action == "codex":
                 executor.submit(_run_codex_retry_job, job["id"], job["log_file"], email, int(account_id))
             else:
-                executor.submit(_run_one_job, job["id"], job["log_file"])
+                executor.submit(run_job, job["id"], job["log_file"])
     except Exception as exc:
         if reserved_codex:
             codex_retry_service.release(email)

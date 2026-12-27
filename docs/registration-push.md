@@ -1,9 +1,14 @@
 # Roxy 注册、Remail 采购和账号推送
 
-默认 `REGISTER_PUSH_ONLY=true`。注册取得账号后，关闭并清理本轮创建的
-Roxy 环境，再同步推送到接收服务。跳过 Codex 自动授权、注册后停留和
-后台套餐查询。新账号的密码、access token、TOTP 不进入账号库或任务记录。
-已有账号数据不做自动删除。
+默认 `REGISTER_PUSH_ONLY=true`、`PLATFORM_OAUTH_ENABLED=false`。
+`PLATFORM_OAUTH_ENABLED=true` 表示需要 platform OAuth RT：注册取得账号后，
+不退出当前登录会话，直接在同一会话里继续发起 platform OAuth（PKCE），最终拿到
+platform access token、refresh token 和 id token，再关闭本轮创建的浏览器环境并
+同步推送到接收服务。不提交密码、不重新登录，也不设置强制重登的 `max_age=0`。
+成功取得 OAuth AT/RT 后使用 OAuth 令牌；OAuth 未取得 RT 时自动回退并推送
+websession AT。关闭该开关时保持旧逻辑，只取 websession AT。无论开关状态，
+都跳过 Codex 自动授权、注册后停留和后台套餐查询。新账号的 AT、RT、TOTP 不进入
+本地账号库或任务记录；已有账号数据不做自动删除。
 
 在 WebUI 的“账号推送”中配置：
 
@@ -13,18 +18,33 @@ PUSH_API_TOKEN=your-admin-key
 PUSH_API_TIMEOUT=15
 PUSH_API_VERIFY_TLS=true
 PUSH_API_INCLUDE_PROXY=false
+PLATFORM_OAUTH_ENABLED=false
+PLATFORM_OAUTH_TIMEOUT=90
 ```
 
 URL 可填写根地址或完整 `/api/accounts` 地址。兼容参考项目的
 `REGISTER_PUSH_API_URL`、`REGISTER_PUSH_API_TOKEN` 等环境变量，
-两者同时存在时带 REGISTER 前缀的值优先。
+推送地址和密钥同时存在时带 REGISTER 前缀的值优先。
+OAuth 开关例外：页面保存的 PLATFORM_OAUTH_ENABLED 优先，未配置时兼容
+REGISTER_PLATFORM_OAUTH_ENABLED。修改开关只影响新批次；同批排队和运行中的任务
+沿用创建时的值，手动新建的重试任务按新批次处理。
 
 推送使用 `Authorization: Bearer <Key>`，JSON 格式：
 
 ```json
-{"accounts":[{"email":"example@outlook.com","access_token":"...","type":"free","source_type":"outlook_external"}]}
+{"accounts":[{
+  "email":"example@outlook.com",
+  "access_token":"...",
+  "refresh_token":"...",
+  "id_token":"...",
+  "type":"free",
+  "source_type":"outlook_external"
+}]}
 ```
 
+开启 `PLATFORM_OAUTH_ENABLED` 且 OAuth 成功时，`access_token` 为 platform OAuth
+返回的 AT，`refresh_token` 用于接收端后续刷新，`id_token` 在服务端返回时一并推送。
+OAuth 未取得 RT 时自动回退为只推送 websession AT，不携带 OAuth 的 RT/ID Token。
 非 Remail 来源为 `source_type=web`。`PUSH_API_INCLUDE_PROXY` 默认 `true`，
 兼容原有行为：注册代理存在时增加 `proxy` 字段。设为 `false`，或在
 WebUI“账号推送”关闭“推送携带代理”，推送时会完全省略 `proxy` 字段，
